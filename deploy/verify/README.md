@@ -1,0 +1,49 @@
+# Deployment verification
+
+The Go tests prove the proxy. Nothing in them can prove a deployment guide,
+because what breaks a deployment is everything around the proxy: a load
+balancer's timeout, a disk that appears under a different name, a log agent
+that truncates. These files build a guide's deployment for real and test it
+from the outside. Maintainer tooling; skip it if you are here to deploy.
+
+| File | What it is |
+|---|---|
+| `azure-government.sh` | Builds what `../azure-government.html` describes in a throwaway resource group (`up`), tests it (`test`), deletes it (`down`). |
+| `client-tests.sh` | The client-side checks: slow responses, streaming, long pauses, large prompts. Runs against any deployment whose upstream is the stub. |
+| `upstream-stub.py` | A stand-in for the Consus gateway that is slow and chatty on command. Fabricated responses only. |
+
+```sh
+az cloud set --name AzureUSGovernment && az login
+export SUBSCRIPTION=<a non-production subscription id>
+export LOCATION=usgovarizona VM_SIZE=Standard_D2as_v6   # a region and size you have quota for
+bash deploy/verify/azure-government.sh up      # ~25 minutes, mostly the gateway
+bash deploy/verify/azure-government.sh test    # ~25 minutes, mostly waiting on the log agent
+bash deploy/verify/azure-government.sh down
+```
+
+`up` creates one resource group, tagged `temporary=true`, and everything
+inside it; `down` deletes that group and nothing else. It also registers the
+`Microsoft.Insights` and `Microsoft.Storage` resource providers on the
+subscription if they are not already, which is standard and is left in place.
+It costs a few dollars a day while it is up, so run `down`.
+
+What `test` checks:
+
+- both VMs installed themselves from first-boot data: service active, log
+  disk mounted, archive scheduled
+- the gateway's public address does not answer, and the proxies cannot be
+  reached around the gateway
+- through the gateway: a 45-second silent response arrives, a stream arrives
+  event by event, a stream survives 40-second pauses, a 600 KB prompt passes
+  (`LONG=1` adds a five-minute silent response)
+- stopping one proxy mid-traffic: its in-flight streams finish, and the
+  gateway stops sending it new requests within seconds
+- log lines and the service's own log reach the workspace, and the alert
+  queries run
+- the nightly archive line copies a closed day to each host's own path and
+  leaves the active file alone
+- the proxy subnet can reach the real gateway
+
+When the guide changes, change the script to match, and the other way round.
+The script runs the guide's commands, so that a guide nobody ran is a failing
+test rather than a customer's first afternoon.

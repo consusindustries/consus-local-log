@@ -97,12 +97,12 @@
 
   <p class="eyebrow">Consus Local Log · Deployment</p>
   <h1>Run Local Log in Azure Government.</h1>
-  <p class="lede">One VM. Four environment variables. No SDKs, no managed identity for
-  the proxy, nothing phones home. About half a day, and most of that is your
-  TLS certificate and your SIEM.</p>
+  <p class="lede">Two small VMs that install themselves, behind your own TLS.
+  No SDKs, no managed identity for the proxy, nothing phones home. About half
+  a day, and most of that is your certificate and your SIEM.</p>
 
   <div class="facts">
-    <div><b>1</b> virtual machine</div>
+    <div><b>2</b> virtual machines</div>
     <div><b>10</b> steps</div>
     <div><b>0</b> cloud APIs in the binary</div>
     <div><b>~½ day</b> including the pilot request</div>
@@ -113,83 +113,173 @@
   <div class="path">
     <div class="box you">your tools<small>base URL changed, keys unchanged</small></div>
     <div class="arrow">→</div>
-    <div class="box you">App Gateway<small>your TLS, Key Vault cert</small></div>
+    <div class="box you">App Gateway<small>your TLS, private address only</small></div>
     <div class="arrow">→</div>
-    <div class="box you">Local Log · VM<small>:4000 · logs to managed disk · ships to Sentinel</small></div>
+    <div class="box you">Local Log · 2 VMs<small>:4000 · logs to managed disk · ships to Sentinel</small></div>
     <div class="arrow">→</div>
     <div class="box">api.consus.io<small>the only egress</small></div>
   </div>
 
+  <h2>Before you start</h2>
+  <p class="sub">Run every command below from a workstation with the Azure CLI,
+  signed in to Azure Government, inside a checkout of this repository at the
+  release tag. The commands read files from <code>deploy/</code>.</p>
+  <pre>git clone --branch v1.0.1 https://github.com/consusindustries/consus-local-log &amp;&amp; cd consus-local-log
+az cloud set --name AzureUSGovernment &amp;&amp; az login
+
+RG=consus  LOCATION=usgovvirginia  VNET=corp-vnet   <span class="c"># yours</span>
+az provider register -n Microsoft.Insights --wait   <span class="c"># once per subscription</span></pre>
+  <p class="sub">This guide assumes a virtual network that already has outbound
+  internet through a NAT gateway, and two empty subnets in it: one for the
+  Application Gateway (<code>gateway</code>, /24) and one for the proxies
+  (<code>proxy</code>). Every step here was run, as written, in Azure
+  Government; <code>deploy/verify/azure-government.sh</code> rebuilds and
+  re-tests the whole thing on demand.</p>
+
   <h2>Ten steps</h2>
   <ol class="steps">
     <li>
-      <h3>Launch one VM.</h3>
-      <p>Ubuntu 24.04 LTS in a <b>private subnet</b> (no public IP), in a Virtual
-      Machine Scale Set with capacity one — <code>usgovvirginia</code> or your
-      region. The scale set is your availability story: if the VM dies, Azure
-      replaces it without a human.</p>
-      <pre>az vmss create --resource-group consus --name consus-local-log \
-  --image Ubuntu2404 --instance-count 1 --orchestration-mode Flexible \
-  --vnet-name corp-vnet --subnet private --public-ip-address ""</pre>
+      <h3>Pick a VM size you can actually launch.</h3>
+      <p>Government subscriptions often have zero quota for the size the CLI
+      picks by default, and the error does not say so. Choose a 2-vCPU, 8&nbsp;GB
+      size that this command lists with no restriction, and check its family
+      has quota. One VM handles a company; the second is for upgrades and
+      failures, not load.</p>
+      <pre>az vm list-skus -l $LOCATION --size Standard_D2 --query "[?!restrictions[0]].name" -o tsv
+az vm list-usage -l $LOCATION -o table | grep -i "D.*Family"
+VM_SIZE=Standard_D2as_v6</pre>
     </li>
     <li>
-      <h3>Install the binary — and prove it.</h3>
-      <p>Download the pinned release and verify the checksum. If your review
-      process demands more, rebuild it from source with the same Go version and
-      compare hashes: the builds are byte-for-byte reproducible.</p>
-      <pre>curl -LO https://github.com/consusindustries/consus-local-log/releases/download/v1.0.0/consus-local-log_v1.0.0_linux_amd64
-curl -LO https://github.com/consusindustries/consus-local-log/releases/download/v1.0.0/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-sudo install -m 0755 consus-local-log_v1.0.0_linux_amd64 /usr/local/bin/consus-local-log</pre>
+      <h3>Create the place the archive goes.</h3>
+      <p>A storage account you own, private, for the nightly copy of each day's
+      log. It comes first because the VMs are told its address at birth. The
+      archive is the complete record: the SIEM copy in step 8 truncates long
+      prompts.</p>
+      <pre>STORAGE=yourarchivename
+az storage account create -g $RG -n $STORAGE --sku Standard_GRS \
+  --allow-blob-public-access false --min-tls-version TLS1_2
+az storage container-rm create -g $RG --storage-account $STORAGE -n consus-local-log
+BLOB=$(az storage account show -g $RG -n $STORAGE --query primaryEndpoints.blob -o tsv)</pre>
     </li>
     <li>
-      <h3>Give the log its own encrypted disk.</h3>
-      <p>A dedicated managed data disk — server-side encryption is on by default;
-      use your own key via a disk encryption set if policy requires. Size for
-      50–100&nbsp;MB per heavy user per day before compression.</p>
-      <pre>sudo mkfs.xfs /dev/disk/azure/scsi1/lun0
-echo "UUID=$(sudo blkid -s UUID -o value /dev/disk/azure/scsi1/lun0) /var/log/consus xfs defaults,noatime 0 2" | sudo tee -a /etc/fstab
-sudo mkdir -p /var/log/consus &amp;&amp; sudo mount -a</pre>
+      <h3>Write the first-boot file.</h3>
+      <p>Three settings, then <code>deploy/install.sh</code>, then the archive
+      step. Read it before you use it: it is the entire install. On first boot
+      it downloads the pinned release, <b>verifies its checksum</b>, formats
+      and mounts the log disk, installs the hardened service, starts it, and
+      checks it answers. If your review demands more, rebuild the binary from
+      source and compare hashes: builds are byte-for-byte reproducible.</p>
+      <pre>{ echo '#!/bin/sh'
+  echo 'export LOCALLOG_VERSION=v1.0.1'
+  echo 'export LOCALLOG_LOG_DEVICE=/dev/disk/azure/data/by-lun/0'
+  echo "export LOCALLOG_ARCHIVE_URL=${BLOB}consus-local-log"
+  cat deploy/install.sh deploy/azure/first-boot-archive.sh
+} &gt; first-boot.sh</pre>
     </li>
     <li>
-      <h3>Run it as a service.</h3>
-      <p>The unit in <code>deploy/systemd/</code> creates the log directory with the
-      right owner and modes, strips every capability the proxy never uses, and
-      sets the stop timeout so a graceful shutdown outlasts your longest stream.</p>
-      <pre>sudo useradd --system --shell /usr/sbin/nologin consuslog
-sudo cp deploy/systemd/consus-local-log.service /etc/systemd/system/
-sudo systemctl daemon-reload &amp;&amp; sudo systemctl enable --now consus-local-log</pre>
+      <h3>Launch two VMs.</h3>
+      <p>Ubuntu 24.04 LTS, <b>no public IP</b>, each with its own encrypted
+      data disk for the log (server-side encryption is on by default; use a
+      disk encryption set for your own key). Size the disk for what a pilot
+      measures: coding agents resend the whole conversation on every request
+      and can write far more than chat users. If a host fails, Azure restarts
+      the VM elsewhere with its disk and its log intact. Add
+      <code>--zone 1</code> and <code>--zone 2</code> where your region has
+      zones.</p>
+      <pre>for VM in llm-proxy-1 llm-proxy-2; do
+  az vm create -g $RG -n $VM --image Ubuntu2404 --size $VM_SIZE \
+    --vnet-name $VNET --subnet proxy --public-ip-address "" --nsg "" \
+    --data-disk-sizes-gb 256 --assign-identity '[system]' \
+    --admin-username azureuser --generate-ssh-keys --custom-data first-boot.sh
+  az role assignment create --role "Storage Blob Data Contributor" \
+    --assignee-object-id $(az vm show -g $RG -n $VM --query identity.principalId -o tsv) \
+    --assignee-principal-type ServicePrincipal \
+    --scope $(az storage account show -g $RG -n $STORAGE --query id -o tsv)
+done</pre>
+      <p>Two minutes later each VM is serving on port 4000. The VM's identity
+      exists for the archive copy and the log agent. <b>The proxy never uses
+      it.</b></p>
+    </li>
+    <li>
+      <h3>Open exactly one door each way.</h3>
+      <p>Proxy subnet: port 4000 from the gateway subnet, nothing else.
+      Gateway subnet: only Azure's own management range from outside your
+      network. Outbound, the VMs need <b>direct</b> 443 through your NAT
+      gateway: no corporate CONNECT proxy in the middle.</p>
+      <pre>az network nsg create -g $RG -n proxy-nsg
+az network nsg rule create -g $RG --nsg-name proxy-nsg -n from-gateway --priority 100 \
+  --access Allow --protocol Tcp --source-address-prefixes GATEWAY-SUBNET-CIDR --destination-port-ranges 4000
+az network nsg rule create -g $RG --nsg-name proxy-nsg -n deny-rest-of-network --priority 4000 \
+  --access Deny --protocol '*' --source-address-prefixes VirtualNetwork --destination-port-ranges '*'
+az network vnet subnet update -g $RG --vnet-name $VNET -n proxy --network-security-group proxy-nsg
+
+az network nsg create -g $RG -n gateway-nsg
+az network nsg rule create -g $RG --nsg-name gateway-nsg -n gateway-manager --priority 100 \
+  --access Allow --protocol Tcp --source-address-prefixes GatewayManager --destination-port-ranges 65200-65535
+az network vnet subnet update -g $RG --vnet-name $VNET -n gateway --network-security-group gateway-nsg</pre>
     </li>
     <li>
       <h3>Put your TLS in front.</h3>
-      <p>An <b>internal</b> Application Gateway with a certificate from Key Vault.
-      Backend pool: the VM on port 4000; health probe <code>/healthz</code> — it
-      answers instantly even while the upstream is down, so it never flaps
-      during an outage.</p>
+      <p>An Application Gateway, <b>Standard_v2, not WAF_v2</b>: the firewall
+      tier limits request bodies to 128&nbsp;KB by default, and its rules can
+      mistake code in a prompt for an attack. Azure makes a v2 gateway carry a public address;
+      it gets no listener, and the rule in step 5 keeps it dark. (If your
+      subscription has the private-only gateway feature, use that instead and
+      skip the public address.) Do the gateway rule in step 5 first.</p>
+      <pre>az network public-ip create -g $RG -n llm-gateway-ip --sku Standard
+az network application-gateway create -g $RG -n llm-gateway --sku Standard_v2 --capacity 2 \
+  --vnet-name $VNET --subnet gateway \
+  --public-ip-address llm-gateway-ip --private-ip-address GATEWAY-PRIVATE-IP \
+  --frontend-port 443 --cert-file your-cert.pfx --cert-password "$PFX_PASSWORD" \
+  --http-settings-port 4000 --http-settings-protocol Http --priority 100 \
+  --servers PROXY-1-IP PROXY-2-IP   <span class="c"># from: az vm list-ip-addresses -g $RG -o table</span></pre>
+      <p>Then the four settings the defaults get wrong. <b>Skip any one and it
+      looks like the proxy is broken.</b> In order: the listener the CLI
+      creates is on the <i>public</i> address; the default health probe is
+      forwarded to the Consus gateway and logged every few seconds; the
+      default 20–30 second timeout returns a 504 for any slower generation;
+      and buffering holds a streamed response back until it is finished.</p>
+      <pre>az network application-gateway http-listener update -g $RG --gateway-name llm-gateway \
+  -n appGatewayHttpListener --frontend-ip appGatewayPrivateFrontendIP
+az network application-gateway probe create -g $RG --gateway-name llm-gateway -n healthz \
+  --protocol Http --host 127.0.0.1 --path /healthz --interval 5 --timeout 5 --threshold 2
+az network application-gateway http-settings update -g $RG --gateway-name llm-gateway \
+  -n appGatewayBackendHttpSettings --timeout 3600 --probe healthz
+az network application-gateway update -g $RG -n llm-gateway \
+  --set 'globalConfiguration={"enableRequestBuffering":false,"enableResponseBuffering":false}'</pre>
     </li>
     <li>
       <h3>Name it yours.</h3>
       <p>A Private DNS zone record — <code>llm.internal.example.com</code> —
-      pointing at the gateway's private frontend. Your domain, deliberately:
+      pointing at the gateway's private address. Your domain, deliberately:
       everything inside the boundary is yours, and the name should say so.</p>
     </li>
     <li>
-      <h3>Open exactly one door each way.</h3>
-      <p>NSG: inbound 4000 from the Application Gateway subnet only; outbound 443
-      through your NAT gateway so the proxy can reach the Consus gateway. The
-      VM needs <b>direct</b> outbound 443 — no corporate CONNECT proxy in the
-      middle.</p>
-    </li>
-    <li>
       <h3>Ship the log.</h3>
-      <p>Azure Monitor Agent with a Data Collection Rule: a <b>Custom Text Log</b>
-      source on <code>/var/log/consus/*.jsonl</code> into a Log Analytics table
-      your Sentinel workspace reads. AMA authenticates with managed identity —
-      <b>the only identity in this whole deployment, and it belongs to the
-      agent, not the proxy.</b> Prefer Splunk or Fluent&nbsp;Bit? The log is
-      plain JSONL; use <code>deploy/fluent-bit/</code>. Ship the service's
-      stderr from journald too — it carries the <i>why</i> behind any logging
-      failure.</p>
+      <p>Azure Monitor Agent with a Data Collection Rule: a <b>Custom JSON
+      Log</b> source on <code>/var/log/consus/*.jsonl</code> into a Log
+      Analytics table your Sentinel workspace reads, plus the service's own
+      log, which carries the <i>why</i> behind any logging failure. The agent
+      starts collecting about ten minutes after this step and ships only lines
+      written after that. <b>Log Analytics truncates long fields</b> (we
+      measured a cut at 262,144 characters), so search and alert here, and
+      treat the archive from step 2 as the complete record. Prefer Splunk or
+      Fluent&nbsp;Bit? The log is plain JSONL; use
+      <code>deploy/fluent-bit/</code>.</p>
+      <pre>WORKSPACE=$(az monitor log-analytics workspace show -g $RG -n YOUR-WORKSPACE --query id -o tsv)
+az rest --method put --url "$WORKSPACE/tables/ConsusLocalLog_CL?api-version=2022-10-01" \
+  --body @deploy/azure/log-table.json
+sed -e "s|__WORKSPACE_ID__|$WORKSPACE|" -e "s|__LOCATION__|$LOCATION|" \
+  deploy/azure/collection-rule.json &gt; collection-rule.json
+RULE=$(az group show -n $RG --query id -o tsv)/providers/Microsoft.Insights/dataCollectionRules/consus-local-log
+az rest --method put --url "$RULE?api-version=2023-03-11" --body @collection-rule.json
+
+for VM in llm-proxy-1 llm-proxy-2; do
+  az vm extension set -g $RG --vm-name $VM --name AzureMonitorLinuxAgent \
+    --publisher Microsoft.Azure.Monitor --enable-auto-upgrade true
+  az rest --method put --body "{\"properties\":{\"dataCollectionRuleId\":\"$RULE\"}}" \
+    --url "$(az vm show -g $RG -n $VM --query id -o tsv)/providers/Microsoft.Insights/dataCollectionRuleAssociations/consus-local-log?api-version=2023-03-11"
+done</pre>
     </li>
     <li>
       <h3>Alarm on silence.</h3>
@@ -197,17 +287,19 @@ sudo systemctl daemon-reload &amp;&amp; sudo systemctl enable --now consus-local
       <code>dropped&nbsp;&gt;&nbsp;0</code> (entries lost — page), an absence alert
       when no lines arrive during working hours, and disk at 80%. For this
       product, <b>logging-stopped is a worse failure than proxy-down.</b></p>
-      <pre>ConsusLocalLog_CL | where dropped_d > 0
-ConsusLocalLog_CL | summarize last=max(TimeGenerated) | where last < ago(15m)</pre>
+      <pre>ConsusLocalLog_CL | where dropped &gt; 0
+ConsusLocalLog_CL | summarize newest=max(TimeGenerated) | where newest &lt; ago(15m)
+Syslog | where ProcessName == "consus-local-log" and SyslogMessage has "log write failed"</pre>
     </li>
     <li>
       <h3>Lock the exits.</h3>
-      <p>Host access through Azure Bastion only — no public SSH. Nightly archive
-      to your own storage account. When the pilot holds, make it mandatory: an
-      Azure Firewall application rule allowing <code>api.consus.io:443</code>
-      from this subnet alone, denied everywhere else, so stragglers fail fast
-      instead of hanging.</p>
-      <pre>15 0 * * * azcopy sync /var/log/consus "https://YOURACCOUNT.blob.core.usgovcloudapi.net/consus-local-log" --exclude-pattern "$(date -u +\%F).jsonl"</pre>
+      <p>Host access through Azure Bastion or run-command only — no public
+      SSH. The nightly archive is already running: each VM copies its closed
+      days to <code>consus-local-log/&lt;hostname&gt;/</code> at 00:15 UTC.
+      When the pilot holds, make it mandatory: an Azure Firewall application
+      rule allowing <code>api.consus.io:443</code> from the proxy subnet
+      alone, denied everywhere else, so stragglers fail fast instead of
+      hanging.</p>
     </li>
   </ol>
 
@@ -220,18 +312,31 @@ ConsusLocalLog_CL | summarize last=max(TimeGenerated) | where last < ago(15m)</p
 curl -s https://llm.internal.example.com/healthz
 <span class="c">   {"upstream_ok":true,"log_misses":0,"uptime_s":42}</span>
 
-<span class="c"># 2. One real request through it</span>
-curl -s https://llm.internal.example.com/v1/models -H "x-api-key: $YOUR_KEY"
+<span class="c"># 2. One real request through it, streamed: words should appear as they are written</span>
+curl -sN https://llm.internal.example.com/v1/chat/completions -H "Authorization: Bearer $YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"YOUR-MODEL","stream":true,"messages":[{"role":"user","content":"Count slowly to twenty."}]}'
 
-<span class="c"># 3. The line is on disk — and in Sentinel moments later</span>
-jq -c '{ts, path, status, consus_key_id}' /var/log/consus/$(date -u +%F).jsonl | tail -1</pre>
+<span class="c"># 3. The line is on disk — and in Sentinel a few minutes later</span>
+az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
+  --scripts 'tail -qn1 /var/log/consus/*.jsonl | cut -c1-300'</pre>
+
+  <h2>Upgrading</h2>
+  <p class="sub">Change <code>LOCALLOG_VERSION</code> in <code>first-boot.sh</code>
+  and run the same file on each VM, <b>one VM at a time</b>; the install is safe
+  to repeat and leaves the log where it is. The stopping proxy finishes its
+  in-flight streams first, and the gateway routes around it within about ten
+  seconds. During those seconds some new requests get a 502, which the common
+  SDKs retry by themselves. With a single VM the same restart is an outage for
+  as long as the longest in-flight generation takes to finish.</p>
+  <pre>az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript --scripts @first-boot.sh</pre>
 
   <h2>What this never needs</h2>
   <ul class="never">
     <li><span><b>No managed identity for the proxy.</b> The binary makes no Azure calls.
-      The only credentialed component is your log shipper.</span></li>
-    <li><span><b>No inbound from the internet.</b> Private subnet, internal gateway,
-      Bastion for humans. Nothing listens publicly.</span></li>
+      The VM's identity serves the log agent and the archive copy only.</span></li>
+    <li><span><b>No inbound from the internet.</b> Private subnets, a gateway whose
+      public address has no listener and no way in, Bastion for humans.</span></li>
     <li><span><b>No agent, no callback, no telemetry.</b> The proxy's only outbound
       connection is the traffic you send through it.</span></li>
     <li><span><b>No sovereign-cloud surprises.</b> Government-cloud friction usually
@@ -242,9 +347,9 @@ jq -c '{ts, path, status, consus_key_id}' /var/log/consus/$(date -u +%F).jsonl |
 
   <footer>
     <p>This page is one of three — <a href="aws-govcloud.html">AWS GovCloud</a> and
-    <a href="gcp.html">Google Cloud</a> follow the same ten steps; only the service names
-    change. Companion files: <code>deploy/systemd/</code>, <code>deploy/fluent-bit/</code>,
-    <code>deploy/alerts.md</code>. Schema, jq recipes, and the egress rule: the project README.</p>
+    <a href="gcp.html">Google Cloud</a> cover the same ground with their own service
+    names. Companion files: <code>deploy/install.sh</code>, <code>deploy/azure/</code>,
+    <code>deploy/systemd/</code>, <code>deploy/fluent-bit/</code>, <code>deploy/alerts.md</code>. Schema, jq recipes, and the egress rule: the project README.</p>
   </footer>
 </main>
 </body>

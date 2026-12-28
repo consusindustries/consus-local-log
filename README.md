@@ -55,9 +55,10 @@ WantedBy=multi-user.target
 
 Shutdown drains in-flight streams, so `TimeoutStopSec` must outlast your
 longest generation — past it, systemd SIGKILLs and buffered log entries die
-with the streams. For production, use the hardened unit in
-[`deploy/`](deploy/), which also covers the shipper, rotation, alerting, and
-sizing.
+with the streams. For production, run [`deploy/install.sh`](deploy/install.sh):
+it verifies the download and installs the hardened unit in one step.
+[`deploy/`](deploy/) also covers the shipper, rotation, alerting, sizing, and
+the load-balancer settings that model traffic needs.
 
 **Local, from source**
 
@@ -219,10 +220,12 @@ writer follows a rename until midnight UTC, and `delaycompress` keeps the
 still-active rotation readable — but it renames date-stamped files for no
 gain, so prefer the `find` lines.
 
-Nightly archive to a bucket you own (skips the active day's file):
+Nightly archive to a bucket you own (skips the active day's file). The
+`$(hostname)` matters once you run more than one instance: they all write the
+same file names, and would overwrite each other in a shared path.
 
 ```
-15 0 * * * aws s3 sync /var/log/consus/ s3://YOUR-BUCKET/consus-local-log/ --exclude "$(date -u +\%F).jsonl"
+15 0 * * * aws s3 sync /var/log/consus/ "s3://YOUR-BUCKET/consus-local-log/$(hostname)/" --exclude "$(date -u +\%F).jsonl"
 ```
 
 ## Making it mandatory

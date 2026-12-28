@@ -28,6 +28,13 @@ Two independent signals, alert on either:
   jq 'select(.dropped > 0) | {ts, dropped}' /var/log/consus/*.jsonl
   ```
 
+  In Log Analytics / Sentinel, with the table from
+  [`azure/log-table.json`](azure/log-table.json):
+
+  ```kusto
+  ConsusLocalLog_CL | where dropped > 0
+  ```
+
 The cause is on the proxy's stderr (journald: `journalctl -u
 consus-local-log`). Ship stderr to the SIEM too — the messages that explain a
 degrading audit trail should not live only on the host.
@@ -40,6 +47,15 @@ fine). This is a SIEM-side absence alert on the ingested stream; 15 minutes
 is a reasonable starting window. Pair it with the egress rule: if the only
 path to the gateway is the proxy, a quiet log during work hours is a real
 signal.
+
+```kusto
+ConsusLocalLog_CL | summarize newest=max(TimeGenerated) | where newest < ago(15m)
+```
+
+(`last` and `latest` are reserved words in KQL; a column by either name is a
+syntax error.) This alert only works if the load balancer's health probe is
+`/healthz`. A probe of any other path is forwarded and logged, so the log
+never goes quiet even when every real client has stopped.
 
 ## 3. Disk (warn at 80%, page at 90%)
 

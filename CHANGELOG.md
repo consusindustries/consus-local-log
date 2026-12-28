@@ -8,6 +8,45 @@ reaches 1.0.0.
 The log schema is the public interface most consumers depend on. Any change to
 a field's name, type, or meaning will appear here first.
 
+## [Unreleased]
+
+No change to the proxy or the log schema. Everything here is under `deploy/`,
+and comes from building the Azure Government guide for real and fixing what
+broke.
+
+### Added
+
+- `deploy/install.sh`: the whole install for any systemd Linux host in one
+  readable script — verified download, service user, optional dedicated log
+  disk, hardened unit, start, health check. Safe to re-run, which is also the
+  upgrade path, and usable as cloud-init first-boot data so a VM installs
+  itself.
+- `deploy/verify/`: a script that builds the Azure Government guide's
+  deployment in a throwaway resource group, tests it, and deletes it, plus the
+  client-side checks it uses, which run against any deployment.
+- `deploy/azure/`: the Log Analytics table, the data collection rule, and the
+  nightly-archive step the Azure guide refers to.
+- `deploy/README.md`: "What a load balancer gets wrong" — the four defaults
+  that make a working proxy look broken — and guidance on running two
+  instances.
+
+### Fixed
+
+- The Azure Government guide, which could not be followed as written. Among
+  the corrections: the first command failed outright; a default Application
+  Gateway returned 504 for any generation slower than its 20–30 s timeout,
+  delivered streamed responses all at once, and put its listener on a public
+  address; the default health probe was forwarded upstream and logged; the
+  log-shipping step named the wrong source type; and both alert queries were
+  invalid KQL. The guide now uses two self-installing VMs rather than a
+  scale set of one, whose replacement instance would have started with an
+  empty log disk.
+- Archive commands now write each host's files under its own path. Every
+  instance uses the same daily file names, so two hosts sharing a path
+  overwrote each other.
+- The systemd unit's comments are plain ASCII, so the file survives cloud
+  CLIs that reject anything else in first-boot data.
+
 ## [1.0.0] - 2026-08-19
 
 ### Added

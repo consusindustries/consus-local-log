@@ -1,0 +1,135 @@
+{
+  "location": "__LOCATION__",
+  "properties": {
+    "streamDeclarations": {
+      "Custom-Json-ConsusLocalLog_CL": {
+        "columns": [
+          {
+            "name": "TimeGenerated",
+            "type": "datetime"
+          },
+          {
+            "name": "ts",
+            "type": "string"
+          },
+          {
+            "name": "consus_request_id",
+            "type": "string"
+          },
+          {
+            "name": "consus_key_id",
+            "type": "string"
+          },
+          {
+            "name": "consus_key_label",
+            "type": "string"
+          },
+          {
+            "name": "key_sha256",
+            "type": "string"
+          },
+          {
+            "name": "path",
+            "type": "string"
+          },
+          {
+            "name": "method",
+            "type": "string"
+          },
+          {
+            "name": "model",
+            "type": "string"
+          },
+          {
+            "name": "status",
+            "type": "int"
+          },
+          {
+            "name": "latency_ms",
+            "type": "long"
+          },
+          {
+            "name": "stream",
+            "type": "boolean"
+          },
+          {
+            "name": "truncated",
+            "type": "boolean"
+          },
+          {
+            "name": "client_disconnected",
+            "type": "boolean"
+          },
+          {
+            "name": "dropped",
+            "type": "long"
+          },
+          {
+            "name": "request",
+            "type": "string"
+          },
+          {
+            "name": "response",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "dataSources": {
+      "logFiles": [
+        {
+          "name": "consusJsonl",
+          "streams": [
+            "Custom-Json-ConsusLocalLog_CL"
+          ],
+          "filePatterns": [
+            "/var/log/consus/*.jsonl"
+          ],
+          "format": "json"
+        }
+      ],
+      "syslog": [
+        {
+          "name": "serviceLog",
+          "streams": [
+            "Microsoft-Syslog"
+          ],
+          "facilityNames": [
+            "daemon"
+          ],
+          "logLevels": [
+            "*"
+          ]
+        }
+      ]
+    },
+    "destinations": {
+      "logAnalytics": [
+        {
+          "name": "workspace",
+          "workspaceResourceId": "__WORKSPACE_ID__"
+        }
+      ]
+    },
+    "dataFlows": [
+      {
+        "streams": [
+          "Custom-Json-ConsusLocalLog_CL"
+        ],
+        "destinations": [
+          "workspace"
+        ],
+        "transformKql": "source | extend TimeGenerated = todatetime(ts)",
+        "outputStream": "Custom-ConsusLocalLog_CL"
+      },
+      {
+        "streams": [
+          "Microsoft-Syslog"
+        ],
+        "destinations": [
+          "workspace"
+        ]
+      }
+    ]
+  }
+}

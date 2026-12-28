@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "schema": {
+      "name": "ConsusLocalLog_CL",
+      "columns": [
+        { "name": "TimeGenerated", "type": "datetime" },
+        { "name": "ts", "type": "string" },
+        { "name": "consus_request_id", "type": "string" },
+        { "name": "consus_key_id", "type": "string" },
+        { "name": "consus_key_label", "type": "string" },
+        { "name": "key_sha256", "type": "string" },
+        { "name": "path", "type": "string" },
+        { "name": "method", "type": "string" },
+        { "name": "model", "type": "string" },
+        { "name": "status", "type": "int" },
+        { "name": "latency_ms", "type": "long" },
+        { "name": "stream", "type": "boolean" },
+        { "name": "truncated", "type": "boolean" },
+        { "name": "client_disconnected", "type": "boolean" },
+        { "name": "dropped", "type": "long" },
+        { "name": "request", "type": "string" },
+        { "name": "response", "type": "string" }
+      ]
+    }
+  }
+}

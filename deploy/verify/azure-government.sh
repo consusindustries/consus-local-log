@@ -18,6 +18,10 @@
 # the checks need a "model" that is slow and chatty on command. One request
 # to the real gateway is still made, to prove the egress path.
 #
+# FRONT_DOOR=load-balancer builds the guide's "simpler front door" instead of
+# the Application Gateway: an internal load balancer, plain HTTP, minutes
+# rather than half an hour. Pass the same value to up, test and down.
+#
 # Needs: az (logged in to the right cloud), openssl, python3. Costs a few
 # dollars a day while it is up: three small VMs, an Application Gateway, a
 # NAT gateway.
@@ -31,6 +35,11 @@ LOCATION="${LOCATION:-usgovvirginia}"
 #   az vm list-skus -l $LOCATION --size Standard_D2 -o table
 VM_SIZE="${VM_SIZE:-Standard_D2as_v6}"
 VERSION="${LOCALLOG_VERSION:-v1.0.1}"
+FRONT_DOOR="${FRONT_DOOR:-gateway}"
+case "$FRONT_DOOR" in
+	gateway | load-balancer) ;;
+	*) echo "FRONT_DOOR must be gateway or load-balancer" >&2; exit 2 ;;
+esac
 TAGS="purpose=consus-local-log-verification temporary=true safe-to-delete=yes"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -50,7 +59,12 @@ on_vm() {
 }
 
 GATEWAY_IP=10.90.0.10
+LB_IP=10.90.1.10
+LB_IDLE_MINUTES="${LB_IDLE_MINUTES:-30}"
 STUB_URL=http://10.90.2.4:4001
+# What a client points at: the gateway's HTTPS listener, or the load
+# balancer's plain-HTTP frontend.
+if [ "$FRONT_DOOR" = gateway ]; then BASE_URL="https://$GATEWAY_IP"; else BASE_URL="http://$LB_IP"; fi
 
 up() {
 	step "resource group $RG in $LOCATION"
@@ -77,11 +91,24 @@ up() {
 		--direction Inbound --access Allow --protocol Tcp \
 		--source-address-prefixes GatewayManager --destination-port-ranges 65200-65535 -o none
 	az network vnet subnet update -g "$RG" --vnet-name corp-vnet -n gateway --network-security-group gateway-nsg -o none
-	# Proxy subnet: port 4000 from the gateway subnet, nothing else.
+	# Proxy subnet: port 4000 from the front door, nothing else.
 	az network nsg create -g "$RG" -n proxy-nsg --tags $TAGS -o none
-	az network nsg rule create -g "$RG" --nsg-name proxy-nsg -n from-gateway --priority 100 \
-		--direction Inbound --access Allow --protocol Tcp \
-		--source-address-prefixes 10.90.0.0/24 --destination-port-ranges 4000 -o none
+	if [ "$FRONT_DOOR" = gateway ]; then
+		az network nsg rule create -g "$RG" --nsg-name proxy-nsg -n from-gateway --priority 100 \
+			--direction Inbound --access Allow --protocol Tcp \
+			--source-address-prefixes 10.90.0.0/24 --destination-port-ranges 4000 -o none
+	else
+		# A load balancer does not sit in the path the way a gateway does: the
+		# proxy sees the client's own address, and the health probe arrives
+		# from the platform. So the rules name the clients (here, the test
+		# subnet) and the probe, and the deny below needs both exceptions.
+		az network nsg rule create -g "$RG" --nsg-name proxy-nsg -n from-load-balancer-probe --priority 100 \
+			--direction Inbound --access Allow --protocol Tcp \
+			--source-address-prefixes AzureLoadBalancer --destination-port-ranges 4000 -o none
+		az network nsg rule create -g "$RG" --nsg-name proxy-nsg -n from-clients --priority 110 \
+			--direction Inbound --access Allow --protocol Tcp \
+			--source-address-prefixes 10.90.2.0/24 --destination-port-ranges 4000 -o none
+	fi
 	az network nsg rule create -g "$RG" --nsg-name proxy-nsg -n deny-rest-of-network --priority 4000 \
 		--direction Inbound --access Deny --protocol '*' \
 		--source-address-prefixes VirtualNetwork --destination-port-ranges '*' -o none
@@ -148,9 +175,20 @@ up() {
 	sed -e "s|__WORKSPACE_ID__|$WORKSPACE|" -e "s|__LOCATION__|$LOCATION|" \
 		"$DEPLOY/azure/collection-rule.json" >"$WORK/collection-rule.json"
 	RULE="/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.Insights/dataCollectionRules/consus-local-log"
-	# A just-registered provider can answer 500 for a minute; retry.
+	# The rule names the table, and is rejected until the table has finished
+	# provisioning; wait for it rather than race it.
+	for try in $(seq 1 30); do
+		state="$(az rest --method get --url "$WORKSPACE/tables/ConsusLocalLog_CL?api-version=2022-10-01" \
+			--query properties.provisioningState -o tsv 2>/dev/null || true)"
+		[ "$state" = Succeeded ] && break
+		sleep 10
+	done
+	# Backstop: a just-registered provider can also answer 500 for a minute.
+	# Only the last attempt's error is worth showing.
 	for try in 1 2 3 4 5; do
-		az rest --method put --url "$RULE?api-version=2023-03-11" --body @"$WORK/collection-rule.json" -o none && break
+		az rest --method put --url "$RULE?api-version=2023-03-11" --body @"$WORK/collection-rule.json" \
+			-o none 2>"$WORK/rule-error" && break
+		if [ "$try" = 5 ]; then cat "$WORK/rule-error" >&2; exit 1; fi
 		sleep 30
 	done
 	for vm in llm-proxy-1 llm-proxy-2; do
@@ -161,34 +199,52 @@ up() {
 			--body "{\"properties\":{\"dataCollectionRuleId\":\"$RULE\"}}"
 	done
 
-	step "Application Gateway (slow: about ten minutes)"
-	openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=llm.internal.example.com" \
-		-keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
-	openssl pkcs12 -export -inkey "$WORK/tls.key" -in "$WORK/tls.crt" -out "$WORK/tls.pfx" -passout pass:verify-only
-	az network public-ip create -g "$RG" -n llm-gateway-ip --sku Standard --tags $TAGS -o none
-	az network application-gateway create -g "$RG" -n llm-gateway --sku Standard_v2 --capacity 2 \
-		--vnet-name corp-vnet --subnet gateway \
-		--public-ip-address llm-gateway-ip --private-ip-address "$GATEWAY_IP" \
-		--frontend-port 443 --cert-file "$WORK/tls.pfx" --cert-password verify-only \
-		--http-settings-port 4000 --http-settings-protocol Http \
-		--servers "$IP1" "$IP2" --priority 100 --tags $TAGS -o none
+	if [ "$FRONT_DOOR" = gateway ]; then
+		step "Application Gateway (slow: about ten minutes)"
+		openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=llm.internal.example.com" \
+			-keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
+		openssl pkcs12 -export -inkey "$WORK/tls.key" -in "$WORK/tls.crt" -out "$WORK/tls.pfx" -passout pass:verify-only
+		az network public-ip create -g "$RG" -n llm-gateway-ip --sku Standard --tags $TAGS -o none
+		az network application-gateway create -g "$RG" -n llm-gateway --sku Standard_v2 --capacity 2 \
+			--vnet-name corp-vnet --subnet gateway \
+			--public-ip-address llm-gateway-ip --private-ip-address "$GATEWAY_IP" \
+			--frontend-port 443 --cert-file "$WORK/tls.pfx" --cert-password verify-only \
+			--http-settings-port 4000 --http-settings-protocol Http \
+			--servers "$IP1" "$IP2" --priority 100 --tags $TAGS -o none
 
-	step "the four gateway settings that defaults get wrong"
-	# 1. The listener the CLI creates sits on the PUBLIC address. Move it.
-	az network application-gateway http-listener update -g "$RG" --gateway-name llm-gateway \
-		-n appGatewayHttpListener --frontend-ip appGatewayPrivateFrontendIP -o none
-	# 2. Probe /healthz. The default probe requests "/" THROUGH the proxy, so
-	#    it is forwarded upstream and logged, several times a minute.
-	az network application-gateway probe create -g "$RG" --gateway-name llm-gateway -n healthz \
-		--protocol Http --host 127.0.0.1 --path /healthz --interval 5 --timeout 5 --threshold 2 -o none
-	# 3. Backend timeout: the default 20-30 s kills any slower generation.
-	az network application-gateway http-settings update -g "$RG" --gateway-name llm-gateway \
-		-n appGatewayBackendHttpSettings --timeout 3600 --probe healthz -o none
-	# 4. Buffering off, or streamed responses arrive all at once at the end.
-	az network application-gateway update -g "$RG" -n llm-gateway -o none \
-		--set 'globalConfiguration={"enableRequestBuffering":false,"enableResponseBuffering":false}'
+		step "the four gateway settings that defaults get wrong"
+		# 1. The listener the CLI creates sits on the PUBLIC address. Move it.
+		az network application-gateway http-listener update -g "$RG" --gateway-name llm-gateway \
+			-n appGatewayHttpListener --frontend-ip appGatewayPrivateFrontendIP -o none
+		# 2. Probe /healthz. The default probe requests "/" THROUGH the proxy, so
+		#    it is forwarded upstream and logged, several times a minute.
+		az network application-gateway probe create -g "$RG" --gateway-name llm-gateway -n healthz \
+			--protocol Http --host 127.0.0.1 --path /healthz --interval 5 --timeout 5 --threshold 2 -o none
+		# 3. Backend timeout: the default 20-30 s kills any slower generation.
+		az network application-gateway http-settings update -g "$RG" --gateway-name llm-gateway \
+			-n appGatewayBackendHttpSettings --timeout 3600 --probe healthz -o none
+		# 4. Buffering off, or streamed responses arrive all at once at the end.
+		az network application-gateway update -g "$RG" -n llm-gateway -o none \
+			--set 'globalConfiguration={"enableRequestBuffering":false,"enableResponseBuffering":false}'
+	else
+		step "internal load balancer (plain HTTP; about two minutes)"
+		az network lb create -g "$RG" -n llm-lb --sku Standard --vnet-name corp-vnet --subnet proxy \
+			--frontend-ip-name front --private-ip-address "$LB_IP" --backend-pool-name proxies --tags $TAGS -o none
+		# /healthz is answered by the proxy itself and never logged.
+		az network lb probe create -g "$RG" --lb-name llm-lb -n healthz \
+			--protocol Http --port 4000 --path /healthz --interval 5 --probe-threshold 2 -o none
+		# Idle timeout at its maximum, and a reset rather than silence when it does
+		# fire, so a client learns at once instead of hanging.
+		az network lb rule create -g "$RG" --lb-name llm-lb -n http --protocol Tcp \
+			--frontend-ip-name front --frontend-port 80 --backend-pool-name proxies --backend-port 4000 \
+			--probe-name healthz --idle-timeout "$LB_IDLE_MINUTES" --enable-tcp-reset true -o none
+		az network lb address-pool address add -g "$RG" --lb-name llm-lb --pool-name proxies \
+			-n llm-proxy-1 --vnet corp-vnet --ip-address "$IP1" -o none
+		az network lb address-pool address add -g "$RG" --lb-name llm-lb --pool-name proxies \
+			-n llm-proxy-2 --vnet corp-vnet --ip-address "$IP2" -o none
+	fi
 
-	step "up. Next: SUBSCRIPTION=$SUB bash $0 test"
+	step "up. Next: SUBSCRIPTION=$SUB FRONT_DOOR=$FRONT_DOOR bash $0 test"
 }
 
 test_all() {
@@ -210,53 +266,83 @@ EOF
 		done
 	done
 
-	step "gateway: the public address must not answer"
-	PUBLIC="$(az network public-ip show -g "$RG" -n llm-gateway-ip --query ipAddress -o tsv)"
-	code="$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "https://$PUBLIC/healthz" || true)"
-	[ "$code" = 000 ] && pass "public address is closed" || fail "public address answered HTTP $code"
+	if [ "$FRONT_DOOR" = gateway ]; then
+		step "gateway: the public address must not answer"
+		PUBLIC="$(az network public-ip show -g "$RG" -n llm-gateway-ip --query ipAddress -o tsv)"
+		code="$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "https://$PUBLIC/healthz" || true)"
+		[ "$code" = 000 ] && pass "public address is closed" || fail "public address answered HTTP $code"
+	fi
 
-	step "client checks through the gateway (about 3 minutes; LONG=1 adds 5)"
-	echo "LONG=${LONG:-0} sh /opt/client-tests.sh https://$GATEWAY_IP" >"$WORK/run-client.sh"
+	step "client checks through the $FRONT_DOOR (about 3 minutes; LONG=1 adds 5)"
+	echo "LONG=${LONG:-0} sh /opt/client-tests.sh $BASE_URL" >"$WORK/run-client.sh"
 	out="$(on_vm test-vm "$WORK/run-client.sh")"
 	grep -E '^(PASS|FAIL)' <<<"$out" || true
 	grep -q '^FAIL' <<<"$out" && FAILED=1
 	grep -q '^PASS' <<<"$out" || fail "client checks produced no result"
 
-	step "proxy subnet accepts port 4000 from the gateway only"
 	IP1="$(az vm show -g "$RG" -n llm-proxy-1 -d --query privateIps -o tsv)"
 	echo "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$IP1:4000/healthz || true" >"$WORK/direct.sh"
-	out="$(on_vm test-vm "$WORK/direct.sh")"
-	grep -q 000 <<<"$out" && pass "direct access from another subnet is refused" || fail "proxy reachable around the gateway"
+	if [ "$FRONT_DOOR" = gateway ]; then
+		step "proxy subnet accepts port 4000 from the gateway only"
+		out="$(on_vm test-vm "$WORK/direct.sh")"
+		grep -q 000 <<<"$out" && pass "direct access from another subnet is refused" || fail "proxy reachable around the gateway"
+	else
+		# With a load balancer the allowed clients can also reach a proxy
+		# directly; what the rules must still stop is everyone else. The other
+		# proxy is the nearest machine that is not an allowed client.
+		step "proxy subnet accepts port 4000 from the named client range only"
+		out="$(on_vm llm-proxy-2 "$WORK/direct.sh")"
+		grep -q 000 <<<"$out" && pass "a machine outside the client range is refused" || fail "proxy reachable from outside the client range"
+	fi
 
-	step "one proxy stops mid-traffic (what an upgrade does)"
-	cat >"$WORK/stop-later.sh" <<'EOF'
-systemd-run --on-active=60 --timer-property=AccuracySec=1s systemctl stop consus-local-log
-systemd-run --on-active=150 --timer-property=AccuracySec=1s systemctl start consus-local-log
+	step "each proxy stops in turn, mid-traffic (what an upgrade does)"
+	# Both, one after the other, because a front door does not promise that any
+	# particular proxy is holding a stream at a given moment: a load balancer
+	# sends connections opened in the same instant to the same backend. Each
+	# proxy records how long its stop took; a stop that took seconds waited for
+	# streams, and that is the drain being exercised rather than assumed.
+	stop_later() { # <seconds until stop> <seconds until start>
+		cat >"$WORK/stop-later.sh" <<EOF
+rm -f /tmp/drain-seconds
+systemd-run --on-active=$1 --timer-property=AccuracySec=1s /bin/sh -c 'S=\$(date +%s); systemctl stop consus-local-log; echo \$(( \$(date +%s) - S )) >/tmp/drain-seconds'
+systemd-run --on-active=$2 --timer-property=AccuracySec=1s systemctl start consus-local-log
 EOF
-	on_vm llm-proxy-1 "$WORK/stop-later.sh" >/dev/null
+	}
+	stop_later 110 200 && on_vm llm-proxy-1 "$WORK/stop-later.sh" >/dev/null
+	stop_later 250 340 && on_vm llm-proxy-2 "$WORK/stop-later.sh" >/dev/null
 	cat >"$WORK/traffic.sh" <<EOF
-G=https://$GATEWAY_IP
-for i in 1 2 3 4; do ( curl -sk -N -m 200 "\$G/v1/sse?n=40&gap=2" | grep -c '^data:' >/tmp/stream\$i ) & done
+G=$BASE_URL
+streams() { for i in 1 2 3 4 5 6 7 8; do ( curl -sk -N -m 200 "\$G/v1/sse?n=50&gap=2" | grep -c '^data:' >/tmp/stream\$1\$i ) & done; }
+streams a
 bad=0
-for s in \$(seq 1 120); do
+for s in \$(seq 1 320); do
+	[ "\$s" = 150 ] && streams b
 	c=\$(curl -sk -m 5 -o /dev/null -w '%{http_code}' "\$G/v1/echo" -d '{"model":"fabricated-model"}')
 	[ "\$c" = 200 ] || bad=\$((bad + 1))
 	sleep 1
 done
 wait
 echo "failed=\$bad"
-echo "streams=\$(cat /tmp/stream1 /tmp/stream2 /tmp/stream3 /tmp/stream4 | tr '\n' ' ')"
+echo "complete=\$(cat /tmp/streama? /tmp/streamb? | grep -cx 50)"
 EOF
 	out="$(on_vm test-vm "$WORK/traffic.sh")"
 	bad="$(sed -n 's/^failed=//p' <<<"$out")"
-	streams="$(sed -n 's/^streams=//p' <<<"$out")"
-	[ "$streams" = "40 40 40 40 " ] && pass "all four in-flight streams finished (drain works)" ||
-		fail "in-flight streams were cut: $streams"
-	# One request a second for two minutes; the probe ejects a dead backend in
-	# about ten seconds, during which half of new requests fail.
-	[ "${bad:-999}" -le 15 ] && pass "$bad of 120 new requests failed while the gateway noticed" ||
-		fail "$bad of 120 new requests failed; the health probe is not ejecting the stopped backend"
-	sleep 45 # let the stopped proxy come back before the next checks
+	complete="$(sed -n 's/^complete=//p' <<<"$out")"
+	[ "$complete" = 16 ] && pass "all 16 streams finished across both stops" ||
+		fail "streams were cut: only ${complete:-0} of 16 finished"
+	echo 'cat /tmp/drain-seconds 2>/dev/null || echo none' >"$WORK/drain.sh"
+	d1="$(on_vm llm-proxy-1 "$WORK/drain.sh" | grep -oE '^[0-9]+$' | tail -1 || true)"
+	d2="$(on_vm llm-proxy-2 "$WORK/drain.sh" | grep -oE '^[0-9]+$' | tail -1 || true)"
+	if [ "${d1:-0}" -ge 5 ] || [ "${d2:-0}" -ge 5 ]; then
+		pass "a stopping proxy waited for its streams (stops took ${d1:-?} s and ${d2:-?} s)"
+	else
+		fail "neither stop had streams to wait for (${d1:-?} s, ${d2:-?} s); the drain was not exercised"
+	fi
+	# One request a second; a stopped backend takes new requests until the
+	# health probe ejects it, a few seconds each time.
+	[ "${bad:-999}" -le 30 ] && pass "$bad of 320 new requests failed while the $FRONT_DOOR noticed" ||
+		fail "$bad of 320 new requests failed; the health probe is not ejecting a stopped backend"
+	sleep 30 # let the second proxy come back before the next checks
 
 	step "log shipping: lines and the service's own log reach the workspace"
 	WSID="$(az monitor log-analytics workspace show -g "$RG" -n llm-logs --query customerId -o tsv)"
@@ -264,7 +350,7 @@ EOF
 	cat >"$WORK/mark.sh" <<EOF
 for i in 1 2 3 4 5 6; do
 	python3 -c "print('{\"model\":\"fabricated-model\",\"marker\":\"$MARK\",\"p\":\"' + 'x' * 300000 + '\"}')" |
-		curl -sk -m 30 -o /dev/null https://$GATEWAY_IP/v1/echo --data-binary @-
+		curl -sk -m 30 -o /dev/null $BASE_URL/v1/echo --data-binary @-
 done
 EOF
 	query() { az monitor log-analytics query -w "$WSID" --analytics-query "$1" --query '[0].n' -o tsv 2>/dev/null || echo 0; }

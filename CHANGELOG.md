@@ -26,6 +26,14 @@ broke.
   client-side checks it uses, which run against any deployment.
 - `deploy/azure/`: the Log Analytics table, the data collection rule, and the
   nightly-archive step the Azure guide refers to.
+- A second, simpler front door in the Azure Government guide: an internal
+  load balancer in place of the Application Gateway. Much faster to build and
+  nothing to tune, at the stated cost of HTTPS between tools and the proxy.
+  `deploy/verify/azure-government.sh` builds and tests either with
+  `FRONT_DOOR`.
+- The Azure Government guide now says how to reach the gateway from outside
+  the network for a test, from one source address only, what that costs
+  while it is open, and how to undo it.
 - `deploy/README.md`: "What a load balancer gets wrong" — the four defaults
   that make a working proxy look broken — and guidance on running two
   instances.

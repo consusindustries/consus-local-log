@@ -21,6 +21,11 @@ bash deploy/verify/azure-government.sh test    # ~25 minutes, mostly waiting on 
 bash deploy/verify/azure-government.sh down
 ```
 
+`FRONT_DOOR=load-balancer` (on `up`, `test` and `down` alike) builds the
+guide's simpler front door instead: an internal load balancer and plain HTTP
+in place of the Application Gateway. It is up in under ten minutes, and every
+check still applies except the ones about the gateway's public address.
+
 `up` creates one resource group, tagged `temporary=true`, and everything
 inside it; `down` deletes that group and nothing else. It also registers the
 `Microsoft.Insights` and `Microsoft.Storage` resource providers on the
@@ -36,8 +41,9 @@ What `test` checks:
 - through the gateway: a 45-second silent response arrives, a stream arrives
   event by event, a stream survives 40-second pauses, a 600 KB prompt passes
   (`LONG=1` adds a five-minute silent response)
-- stopping one proxy mid-traffic: its in-flight streams finish, and the
-  gateway stops sending it new requests within seconds
+- stopping each proxy in turn mid-traffic: in-flight streams finish, the
+  stop is seen to wait for them, and the front door stops sending a stopped
+  proxy new requests within seconds
 - log lines and the service's own log reach the workspace, and the alert
   queries run
 - the nightly archive line copies a closed day to each host's own path and

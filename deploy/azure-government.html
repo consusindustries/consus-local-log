@@ -263,7 +263,9 @@ az network application-gateway update -g $RG -n llm-gateway \
       starts collecting about ten minutes after this step and ships only lines
       written after that. <b>Log Analytics truncates long fields</b> (we
       measured a cut at 262,144 characters), so search and alert here, and
-      treat the archive from step 2 as the complete record. Prefer Splunk or
+      treat the archive from step 2 as the complete record. If the rule is rejected
+      because the table "is not available" yet, wait a minute and run that
+      command again: the table takes a moment to finish being created. Prefer Splunk or
       Fluent&nbsp;Bit? The log is plain JSONL; use
       <code>deploy/fluent-bit/</code>.</p>
       <pre>WORKSPACE=$(az monitor log-analytics workspace show -g $RG -n YOUR-WORKSPACE --query id -o tsv)
@@ -303,6 +305,83 @@ Syslog | where ProcessName == "consus-local-log" and SyslogMessage has "log writ
     </li>
   </ol>
 
+  <h2>A simpler front door, without HTTPS</h2>
+  <p class="sub"><b>Read the cost first: with this option, API keys and prompts
+  cross your network unencrypted between each tool and the proxy.</b> An Azure
+  internal load balancer cannot do HTTPS. Use it only where that stretch of
+  network is already trusted or encrypted some other way; otherwise use the
+  Application Gateway above.</p>
+  <p class="sub">What it buys: the whole deployment builds in under ten
+  minutes, where the gateway path took twenty-nine, and there are no gateway
+  settings to get wrong, because a load balancer passes connections through without
+  reading them. It replaces steps 5 and 6. Every other step is the same, and
+  you do not need the <code>gateway</code> subnet. In our test a response that
+  stayed silent for five minutes arrived intact, streams arrived as they were
+  written, and stopping each proxy in turn cut no stream and failed at most 8
+  of 320 new requests.</p>
+  <pre><span class="c"># Step 5, instead: name your clients. A load balancer hands the proxy the
+# client's own address, and its health probe comes from Azure's.</span>
+az network nsg create -g $RG -n proxy-nsg
+az network nsg rule create -g $RG --nsg-name proxy-nsg -n from-load-balancer-probe --priority 100 \
+  --access Allow --protocol Tcp --source-address-prefixes AzureLoadBalancer --destination-port-ranges 4000
+az network nsg rule create -g $RG --nsg-name proxy-nsg -n from-clients --priority 110 \
+  --access Allow --protocol Tcp --source-address-prefixes YOUR-CLIENT-CIDRS --destination-port-ranges 4000
+az network nsg rule create -g $RG --nsg-name proxy-nsg -n deny-rest-of-network --priority 4000 \
+  --access Deny --protocol '*' --source-address-prefixes VirtualNetwork --destination-port-ranges '*'
+az network vnet subnet update -g $RG --vnet-name $VNET -n proxy --network-security-group proxy-nsg
+
+<span class="c"># Step 6, instead: the load balancer. Port 80 in front, the proxies' 4000 behind.</span>
+az network lb create -g $RG -n llm-lb --sku Standard --vnet-name $VNET --subnet proxy \
+  --frontend-ip-name front --private-ip-address LB-PRIVATE-IP --backend-pool-name proxies
+az network lb probe create -g $RG --lb-name llm-lb -n healthz \
+  --protocol Http --port 4000 --path /healthz --interval 5 --probe-threshold 2
+az network lb rule create -g $RG --lb-name llm-lb -n http --protocol Tcp \
+  --frontend-ip-name front --frontend-port 80 --backend-pool-name proxies --backend-port 4000 \
+  --probe-name healthz --idle-timeout 30 --enable-tcp-reset true
+az network lb address-pool address add -g $RG --lb-name llm-lb --pool-name proxies \
+  -n llm-proxy-1 --vnet $VNET --ip-address PROXY-1-IP
+az network lb address-pool address add -g $RG --lb-name llm-lb --pool-name proxies \
+  -n llm-proxy-2 --vnet $VNET --ip-address PROXY-2-IP</pre>
+  <p class="sub">Three things differ from the gateway. The address your people
+  use begins with <code>http://</code>. The clients you named can also reach
+  either proxy directly on port 4000, which changes nothing about what is
+  logged. And connections a tool opens in the same instant tend to land on
+  the same proxy; over time the two share the work evenly.</p>
+
+  <h2>Reaching it from outside the network (testing only)</h2>
+  <p class="sub"><b>Possible, and not recommended.</b> The proxy has no
+  authentication of its own: it forwards whatever arrives and writes it to
+  the log. A listener open to the internet lets anyone fill your log disk,
+  and it gives up the property this design rests on, that nothing here is
+  exposed. The only safe form is one source address, for a test, undone the
+  same day.</p>
+  <p class="sub">On the Application Gateway it takes two commands, not one.
+  The first moves the listener to the gateway's public address and takes
+  about two minutes; by itself it opens nothing, because the subnet's
+  firewall still refuses the internet. The second lets one address in.
+  Never widen that source beyond addresses you own.</p>
+  <pre><span class="c"># 1. Move the listener to the public address</span>
+az network application-gateway http-listener update -g $RG --gateway-name llm-gateway \
+  -n appGatewayHttpListener --frontend-ip appGatewayFrontendIP
+
+<span class="c"># 2. Allow HTTPS from one address only</span>
+az network nsg rule create -g $RG --nsg-name gateway-nsg -n testing-from-one-address --priority 200 \
+  --access Allow --protocol Tcp --source-address-prefixes YOUR-IP/32 --destination-port-ranges 443</pre>
+  <p class="sub">We ran exactly this. The public address answered the one
+  allowed address at once and refused a second address we tried. <b>While it is
+  open, the private address stops answering</b>: the gateway has one
+  listener, and it has moved, so your people inside lose their endpoint for
+  the length of the test. To undo it, remove the rule first, which closes
+  the door within seconds, then move the listener back, which took ten
+  minutes in our test:</p>
+  <pre>az network nsg rule delete -g $RG --nsg-name gateway-nsg -n testing-from-one-address
+az network application-gateway http-listener update -g $RG --gateway-name llm-gateway \
+  -n appGatewayHttpListener --frontend-ip appGatewayPrivateFrontendIP</pre>
+  <p class="sub">Afterwards the public address was closed again and the
+  private one answered as before. None of this applies to the simpler front
+  door above: an internal load balancer has no public address to open, and
+  we have not tested giving it one.</p>
+
   <h2>Tell your people one thing</h2>
   <p class="sub">Keys, tools, SDKs — unchanged. One setting moves:</p>
   <pre>export OPENAI_BASE_URL=https://llm.internal.example.com/v1</pre>
@@ -336,7 +415,8 @@ az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
     <li><span><b>No managed identity for the proxy.</b> The binary makes no Azure calls.
       The VM's identity serves the log agent and the archive copy only.</span></li>
     <li><span><b>No inbound from the internet.</b> Private subnets, a gateway whose
-      public address has no listener and no way in, Bastion for humans.</span></li>
+      public address has no listener and no way in (the load balancer has no
+      public address at all), Bastion for humans.</span></li>
     <li><span><b>No agent, no callback, no telemetry.</b> The proxy's only outbound
       connection is the traffic you send through it.</span></li>
     <li><span><b>No sovereign-cloud surprises.</b> Government-cloud friction usually

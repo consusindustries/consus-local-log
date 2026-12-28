@@ -84,6 +84,12 @@ balancer has the same settings under other names.
 [`verify/client-tests.sh`](verify/client-tests.sh) checks all four from the
 client's side of any deployment.
 
+A plain TCP load balancer avoids all four, because it passes connections
+through without reading them, and it is far quicker to build. The price is
+HTTPS: keys and prompts then cross your network unencrypted between each tool
+and the proxy. The Azure guide documents that option, and when it is
+acceptable, under "A simpler front door, without HTTPS".
+
 ## Two instances, not one
 
 Once the egress rule makes the proxy mandatory, one instance is a single

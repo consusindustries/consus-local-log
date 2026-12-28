@@ -37,3 +37,6 @@ logs/
 
 # Locally built binary
 /consus-local-log
+
+# Local agent tooling state (worktrees, settings); never part of the project
+.claude/

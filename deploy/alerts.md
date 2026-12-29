@@ -28,6 +28,13 @@ Two independent signals, alert on either:
   jq 'select(.dropped > 0) | {ts, dropped}' /var/log/consus/*.jsonl
   ```
 
+  In Log Analytics / Sentinel, with the table from
+  [`azure/log-table.json`](azure/log-table.json):
+
+  ```kusto
+  ConsusLocalLog_CL | where dropped > 0
+  ```
+
 The cause is on the proxy's stderr (journald: `journalctl -u
 consus-local-log`). Ship stderr to the SIEM too — the messages that explain a
 degrading audit trail should not live only on the host.
@@ -40,6 +47,15 @@ fine). This is a SIEM-side absence alert on the ingested stream; 15 minutes
 is a reasonable starting window. Pair it with the egress rule: if the only
 path to the gateway is the proxy, a quiet log during work hours is a real
 signal.
+
+```kusto
+ConsusLocalLog_CL | summarize newest=max(TimeGenerated) | where newest < ago(15m)
+```
+
+(`last` and `latest` are reserved words in KQL; a column by either name is a
+syntax error.) This alert only works if the load balancer's health probe is
+`/healthz`. A probe of any other path is forwarded and logged, so the log
+never goes quiet even when every real client has stopped.
 
 ## 3. Disk (warn at 80%, page at 90%)
 
@@ -59,6 +75,51 @@ before compression.
   from the instance — an egress or DNS problem on your side, or a Consus
   outage. Client traffic is failing fast with 502s during this window and
   every 502 is still logged.
+
+## 5. The nightly archive (Azure; page next business day)
+
+Where the archive is the complete record (the Azure guide's
+[`azure/first-boot-archive.sh`](azure/first-boot-archive.sh)), a night it
+does not run is a day that exists only on the host. Each run logs one line to
+syslog, facility `daemon`, tag `consus-local-log-archive`, which the
+collection rule ships to the `Syslog` table:
+
+- priority `info`, text beginning `archive ok: Final Job Status: Completed`,
+  then the number of files copied
+- priority `err`, text beginning `archive FAILED: exit N`, then azcopy's own
+  final status and error
+
+In the `Syslog` table the priority is the `SeverityLevel` column, where `err`
+is spelled `error`. Alert on either query. A failure:
+
+```kusto
+Syslog
+| where ProcessName == "consus-local-log-archive" and SeverityLevel == "error"
+| project TimeGenerated, Computer, SyslogMessage
+```
+
+And absence, which matters as much: a missing role assignment fails loudly,
+but a deleted cron file or a VM that was off at 00:15 logs nothing at all.
+This lists every host that has been up for more than a day (by the agent's
+heartbeat) with no successful run in the last 26 hours:
+
+```kusto
+Heartbeat
+| where TimeGenerated > ago(2d)
+| summarize first_seen=min(TimeGenerated), seen=max(TimeGenerated) by Computer
+| where seen > ago(1h) and first_seen < ago(26h)
+| join kind=leftanti (
+    Syslog
+    | where TimeGenerated > ago(26h)
+    | where ProcessName == "consus-local-log-archive" and SeverityLevel == "info"
+    | distinct Computer
+  ) on Computer
+```
+
+To see the result on the host itself: `journalctl -t consus-local-log-archive`.
+To archive now, as root: `/usr/local/sbin/consus-local-log-archive`. It
+prints azcopy's summary, ending `Final Job Status: Completed` on success,
+logs the same line the nightly run would, and exits non-zero on failure.
 
 ## Traffic alerts
 

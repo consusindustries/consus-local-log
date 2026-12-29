@@ -1,6 +1,6 @@
 # Production systemd unit for consus-local-log.
 #
-# Prerequisite: a service user —
+# Prerequisite: a service user:
 #   sudo useradd --system --shell /usr/sbin/nologin consuslog
 #
 # The log directory is created and owned by systemd (LogsDirectory below), so
@@ -30,7 +30,7 @@ Restart=always
 RestartSec=2
 
 # Shutdown drains in-flight streams with no deadline of its own; this is the
-# real bound. Set it longer than your longest model generation — when it
+# real bound. Set it longer than your longest model generation: when it
 # expires, systemd sends SIGKILL, which severs streams and discards up to 256
 # buffered log entries. A second `systemctl stop` (or kill -TERM) terminates
 # the proxy immediately if you need it down now.

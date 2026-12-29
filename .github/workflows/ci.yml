@@ -67,3 +67,36 @@ jobs:
           # Nothing was dropped: the volume is writable by the image's UID.
           curl -s http://127.0.0.1:4000/healthz | grep -q '"log_misses":0'
           docker rm -f cll
+
+  # The deployment files are shell and JSON that no Go test touches, and a
+  # customer runs them as root. These checks are the cheap ones; the expensive
+  # one, a real build in a real cloud, is deploy/verify/.
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Scripts parse
+        run: |
+          set -euo pipefail
+          for f in deploy/install.sh deploy/azure/first-boot-archive.sh deploy/verify/client-tests.sh; do sh -n "$f"; done
+          bash -n deploy/verify/azure-government.sh
+          python3 -m py_compile deploy/verify/upstream-stub.py
+          python3 -m json.tool deploy/azure/log-table.json > /dev/null
+          python3 -m json.tool deploy/azure/collection-rule.json > /dev/null
+      # install.sh carries the unit inline so that it is one file; this is what
+      # keeps the inline copy and the reference copy from drifting.
+      - name: The unit inside install.sh is the unit in deploy/systemd
+        run: sh deploy/install.sh --print-unit | diff - deploy/systemd/consus-local-log.service
+      # Some cloud CLIs refuse first-boot data containing non-ASCII bytes.
+      - name: First-boot files are plain ASCII
+        run: "! grep -n -P '[^\\x00-\\x7F]' deploy/install.sh deploy/azure/first-boot-archive.sh deploy/systemd/consus-local-log.service"
+      # A guide that installs one version while install.sh defaults to another
+      # is a guide nobody ran.
+      - name: The pinned version agrees everywhere
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^VERSION="${LOCALLOG_VERSION:-\(.*\)}"$/\1/p' deploy/install.sh)
+          test -n "$v"
+          grep -q "LOCALLOG_VERSION:-$v}" deploy/verify/azure-government.sh
+          grep -q "export LOCALLOG_VERSION=$v'" deploy/azure-government.html
+          grep -q "clone --branch $v " deploy/azure-government.html

@@ -10,7 +10,9 @@
 #
 # Everything lives in one resource group (RG, default
 # rg-consus-local-log-verify), tagged temporary; "down" deletes that group
-# and nothing else. Two subscription-level side effects, both standard and
+# and nothing else. "up" and "down" refuse a group that exists without this
+# script's tag, so a mistyped or inherited RG cannot touch someone else's
+# resources. Two subscription-level side effects, both standard and
 # both left in place: the Microsoft.Insights and Microsoft.Storage resource
 # providers are registered if they were not.
 #
@@ -58,6 +60,17 @@ on_vm() {
 		--scripts @"$2" --query 'value[0].message' -o tsv
 }
 
+# ours_or_absent: stop unless the resource group is missing or carries this
+# script's tag. "down" deletes a whole group by name and "up" builds into
+# one; neither should ever act on a group this script did not create.
+ours_or_absent() {
+	[ "$(az group exists -n "$RG")" = true ] || return 0
+	purpose="$(az group show -n "$RG" --query tags.purpose -o tsv)"
+	[ "$purpose" = consus-local-log-verification ] && return 0
+	echo "resource group $RG exists and was not created by this script (no purpose=consus-local-log-verification tag); refusing to touch it" >&2
+	exit 1
+}
+
 GATEWAY_IP=10.90.0.10
 LB_IP=10.90.1.10
 LB_IDLE_MINUTES="${LB_IDLE_MINUTES:-30}"
@@ -68,6 +81,7 @@ if [ "$FRONT_DOOR" = gateway ]; then BASE_URL="https://$GATEWAY_IP"; else BASE_U
 
 up() {
 	step "resource group $RG in $LOCATION"
+	ours_or_absent
 	az provider register -n Microsoft.Insights --wait
 	az provider register -n Microsoft.Storage --wait
 	az group create -n "$RG" -l "$LOCATION" --tags $TAGS -o none
@@ -396,6 +410,8 @@ EOF
 
 down() {
 	step "deleting resource group $RG"
+	ours_or_absent
+	if [ "$(az group exists -n "$RG")" != true ]; then echo "already gone"; rm -rf "$WORK"; return 0; fi
 	az group delete -n "$RG" --yes
 	rm -rf "$WORK"
 }
@@ -404,5 +420,5 @@ case "${1:-}" in
 	up) up ;;
 	test) test_all ;;
 	down) down ;;
-	*) sed -n '2,24p' "$0"; exit 2 ;;
+	*) sed -n '2,29p' "$0"; exit 2 ;;
 esac

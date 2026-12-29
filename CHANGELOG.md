@@ -19,8 +19,8 @@ broke.
 - `deploy/install.sh`: the whole install for any systemd Linux host in one
   readable script — verified download, service user, optional dedicated log
   disk, hardened unit, start, health check. Safe to re-run, which is also the
-  upgrade path, and usable as cloud-init first-boot data so a VM installs
-  itself.
+  upgrade path (settings from the last run are kept), and usable as
+  cloud-init first-boot data so a VM installs itself.
 - `deploy/verify/`: a script that builds the Azure Government guide's
   deployment in a throwaway resource group, tests it, and deletes it, plus the
   client-side checks it uses, which run against any deployment.
@@ -34,6 +34,10 @@ broke.
 - The Azure Government guide now says how to reach the gateway from outside
   the network for a test, from one source address only, what that costs
   while it is open, and how to undo it.
+- `deploy/install.sh` schedules cleanup of old log files, so the log disk no
+  longer fills up: a nightly cron job compresses closed days and deletes them
+  after 90 days. `LOCALLOG_RETAIN_DAYS` changes the number of days, or with
+  `off` keeps everything (still compressed).
 - `deploy/README.md`: "What a load balancer gets wrong" — the four defaults
   that make a working proxy look broken — and guidance on running two
   instances.

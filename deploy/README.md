@@ -29,8 +29,9 @@ required by the proxy.
 [`install.sh`](install.sh) is the whole install for a systemd Linux host — a
 cloud VM, a Hyper-V or VMware guest, bare metal. It downloads the pinned
 release, verifies the checksum, creates the service user, optionally formats
-and mounts a dedicated log disk, installs the hardened unit, starts the
-service, and checks that it answers. Read it first; it is short.
+and mounts a dedicated log disk, installs the hardened unit, schedules
+cleanup of old log files, starts the service, and checks that it answers.
+Read it first; it is short.
 
 ```sh
 sudo LOCALLOG_LOG_DEVICE=/dev/sdb sh install.sh    # omit the variable to log to the root disk
@@ -42,6 +43,12 @@ a VM can install itself with no one logged in. For a host with no route to
 GitHub, copy the release binary and `SHA256SUMS` over and point
 `LOCALLOG_FROM` at the directory.
 
+Log files are kept 90 days by default: a cron file compresses each closed day
+and deletes it once older than `LOCALLOG_RETAIN_DAYS`. Set that to another
+number of days, or to `off` if your retention policy forbids deleting (closed
+days are still compressed). The settings it accepts are listed at the top of
+the script; on a re-run, any you leave out keep their saved values.
+
 Then, in order:
 
 1. **Verify** — `curl -s localhost:4000/healthz`, send one request through,
@@ -49,9 +56,10 @@ Then, in order:
 2. **Shipper** — [`fluent-bit/`](fluent-bit/) tails the directory into your
    SIEM. Also ship the service's stderr (journald), which carries the
    why behind any logging failure.
-3. **Rotation** — the cron `find` lines in the README's "Rotation and
-   archival", or [`logrotate/consus-local-log`](logrotate/consus-local-log)
-   if you standardize on logrotate.
+3. **Rotation** — done if you used `install.sh`. Otherwise the cron `find`
+   lines in the README's "Rotation and archival", or
+   [`logrotate/consus-local-log`](logrotate/consus-local-log) if you
+   standardize on logrotate.
 4. **Alerts** — [`alerts.md`](alerts.md). At minimum: entries being lost, and
    the log going quiet.
 5. **Enforcement** — once the pilot holds, the egress rule from the README's

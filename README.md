@@ -207,7 +207,10 @@ jq -r 'select(.consus_request_id != "")
 
 The proxy already starts a new file each UTC day, so "rotation" is only
 compressing and expiring closed files — and the recommended way to do that
-never touches the active file at all. Two `find` lines in cron:
+never touches the active file at all. [`deploy/install.sh`](deploy/install.sh)
+sets this up for you: 90 days, or whatever its `LOCALLOG_RETAIN_DAYS` setting
+says (the proxy itself never deletes anything). By hand, two `find` lines in
+cron:
 
 ```sh
 find /var/log/consus -name '*.jsonl' -mtime +1 -exec gzip {} +

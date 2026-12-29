@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs consus-local-log on a systemd Linux host, start to finish: download
 # a pinned release, verify its checksum, create the service user, optionally
-# prepare a dedicated log disk, install the hardened unit, start the service,
-# and confirm it answers.
+# prepare a dedicated log disk, install the hardened unit, schedule cleanup of
+# old log files, start the service, and confirm it answers.
 #
 # It is the same on every platform (a cloud VM, a Hyper-V or VMware guest, a
 # bare-metal host) and it is safe to run again: every step checks before it
@@ -22,9 +22,15 @@
 #   LOCALLOG_FROM        directory already holding the release binary and
 #                        SHA256SUMS, for hosts with no route to GitHub. The
 #                        checksum is still verified.
+#   LOCALLOG_RETAIN_DAYS days to keep log files before deleting them
+#                        (default 90), or off (or 0) to never delete.
+#                        Closed days are gzipped either way. See step 5.
 #   LOCALLOG_UPSTREAM, LOCALLOG_LISTEN, LOCALLOG_MAX_CAPTURE
 #                        passed through to the service when set; see the
 #                        README's Configuration table.
+#
+# LOCALLOG_RETAIN_DAYS and the service settings are saved: on a re-run, one
+# you pass replaces its saved value and one you leave out keeps it.
 #
 #   sh install.sh --print-unit   prints the systemd unit and exits.
 set -eu
@@ -32,6 +38,8 @@ set -eu
 VERSION="${LOCALLOG_VERSION:-v1.0.1}"
 LOG_DIR=/var/log/consus
 UNIT=/etc/systemd/system/consus-local-log.service
+DROPIN="$UNIT.d/settings.conf"
+CLEANUP=/etc/cron.d/consus-local-log-cleanup
 RELEASES=https://github.com/consusindustries/consus-local-log/releases/download
 
 # The unit is carried inline so that this one file is the whole install. It is
@@ -108,6 +116,9 @@ fi
 
 say() { echo "consus-local-log install: $*"; }
 die() { say "FAILED: $*" >&2; exit 1; }
+# saved FILE PREFIX: the rest of the line starting PREFIX in a file an earlier
+# run wrote, or nothing. Those files are where settings are remembered.
+saved() { [ -f "$1" ] && sed -n "s/^$2//p" "$1" || true; }
 
 [ "$(id -u)" = 0 ] || die "run as root (sudo sh install.sh)"
 command -v systemctl >/dev/null || die "this host does not use systemd"
@@ -118,6 +129,14 @@ case "$(uname -m)" in
 	*) die "unsupported CPU $(uname -m); releases cover amd64 and arm64" ;;
 esac
 BIN="consus-local-log_${VERSION}_linux_${ARCH}"
+
+# Checked before anything is touched, so a typo installs nothing.
+RETAIN="${LOCALLOG_RETAIN_DAYS:-$(saved "$CLEANUP" "# LOCALLOG_RETAIN_DAYS=")}"
+RETAIN="${RETAIN:-90}"
+case "$RETAIN" in
+	off | 0) RETAIN=off ;;
+	*[!0-9]* | 0*) die "LOCALLOG_RETAIN_DAYS=$RETAIN: give a number of days, or off" ;;
+esac
 
 # 1. Fetch and verify. Nothing is installed until the checksum passes.
 WORK="$(mktemp -d)"
@@ -165,13 +184,14 @@ if [ -n "${LOCALLOG_LOG_DEVICE:-}" ]; then
 	fi
 fi
 
-# 4. Binary, unit, and any settings the operator passed in.
+# 4. Binary, unit, and settings: each one passed in, else the value the
+# drop-in already holds from an earlier run.
 install -m 0755 "$WORK/$BIN" /usr/local/bin/consus-local-log
 print_unit >"$UNIT"
-DROPIN="$UNIT.d/settings.conf"
 SETTINGS=""
 for v in LOCALLOG_UPSTREAM LOCALLOG_LISTEN LOCALLOG_MAX_CAPTURE; do
 	eval "val=\${$v:-}"
+	[ -n "$val" ] || val="$(saved "$DROPIN" "Environment=$v=")"
 	[ -n "$val" ] && SETTINGS="${SETTINGS}Environment=$v=$val
 "
 done
@@ -180,13 +200,39 @@ if [ -n "$SETTINGS" ]; then
 	printf '[Service]\n%s' "$SETTINGS" >"$DROPIN"
 fi
 
-# 5. Start, and prove it. restart rather than start so that a re-run after an
-# upgrade picks up the new binary.
+# 5. Log cleanup. The proxy writes one file per UTC day and never removes
+# one, so cron does: gzip closed days, then delete compressed days older than
+# LOCALLOG_RETAIN_DAYS. Nothing is deleted now; cron's first run is at 01:30.
+#
+# A day is gzipped only once untouched for two full days (-mtime +1). The
+# nightly archive (00:15, if installed) copies only *.jsonl, so this margin
+# means it has copied each day at least once, normally twice, before the day
+# becomes .gz; 01:30 keeps this run after the archive's. The active day is
+# also excluded by name. "\%" is cron's escape for a literal percent sign.
+mkdir -p /etc/cron.d
+cat >"$CLEANUP" <<CRON_EOF
+# LOCALLOG_RETAIN_DAYS=$RETAIN
+# Written by consus-local-log's install.sh; re-run it to change.
+30 1 * * * root find $LOG_DIR -name '*.jsonl' ! -name "\$(date -u +\\%F).jsonl" -mtime +1 -exec gzip {} +
+CRON_EOF
+if [ "$RETAIN" = off ]; then
+	say "log cleanup: closed days gzipped, never deleted"
+else
+	echo "30 1 * * * root find $LOG_DIR -name '*.jsonl.gz' -mtime +$RETAIN -delete" >>"$CLEANUP"
+	say "log cleanup: closed days gzipped, deleted after $RETAIN days"
+fi
+command -v cron >/dev/null || command -v crond >/dev/null ||
+	say "WARNING: no cron on this host, so $CLEANUP will not run until one is installed"
+
+# 6. Start, and prove it. restart rather than start so that a re-run after an
+# upgrade picks up the new binary. The port probed is the one in the
+# drop-in, which is what the service was just started with.
 systemctl daemon-reload
 systemctl enable consus-local-log >/dev/null 2>&1
 systemctl restart consus-local-log
 
-PORT="${LOCALLOG_LISTEN:-:4000}"
+PORT="$(saved "$DROPIN" Environment=LOCALLOG_LISTEN=)"
+PORT="${PORT:-:4000}"
 PORT="${PORT##*:}"
 n=0
 until curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do

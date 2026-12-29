@@ -84,16 +84,17 @@ does not run is a day that exists only on the host. Each run logs one line to
 syslog, facility `daemon`, tag `consus-local-log-archive`, which the
 collection rule ships to the `Syslog` table:
 
-- priority `info`, text `archive ok: Final Job Status: Completed; Number of
-  Copy Transfers Completed: N`
-- priority `err`, text `archive FAILED: exit N; ...` followed by azcopy's own
+- priority `info`, text beginning `archive ok: Final Job Status: Completed`,
+  then the number of files copied
+- priority `err`, text beginning `archive FAILED: exit N`, then azcopy's own
   final status and error
 
-Alert on either query. A failure:
+In the `Syslog` table the priority is the `SeverityLevel` column, where `err`
+is spelled `error`. Alert on either query. A failure:
 
 ```kusto
 Syslog
-| where ProcessName == "consus-local-log-archive" and SeverityLevel == "err"
+| where ProcessName == "consus-local-log-archive" and SeverityLevel == "error"
 | project TimeGenerated, Computer, SyslogMessage
 ```
 

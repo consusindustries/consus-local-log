@@ -16,8 +16,8 @@ from the outside. Maintainer tooling; skip it if you are here to deploy.
 az cloud set --name AzureUSGovernment && az login
 export SUBSCRIPTION=<a non-production subscription id>
 export LOCATION=usgovarizona VM_SIZE=Standard_D2as_v6   # a region and size you have quota for
-bash deploy/verify/azure-government.sh up      # ~25 minutes, mostly the gateway
-bash deploy/verify/azure-government.sh test    # ~25 minutes, mostly waiting on the log agent
+bash deploy/verify/azure-government.sh up      # ~30 minutes, mostly the gateway
+bash deploy/verify/azure-government.sh test    # ~30 minutes, mostly waiting on the log agent
 bash deploy/verify/azure-government.sh down
 ```
 
@@ -35,7 +35,7 @@ It costs a few dollars a day while it is up, so run `down`.
 What `test` checks:
 
 - both VMs installed themselves from first-boot data: service active, log
-  disk mounted, archive scheduled
+  disk mounted, archive scheduled, pinned azcopy, cleanup set to 90 days
 - the gateway's public address does not answer, and the proxies cannot be
   reached around the gateway
 - through the gateway: a 45-second silent response arrives, a stream arrives
@@ -46,9 +46,24 @@ What `test` checks:
   proxy new requests within seconds
 - log lines and the service's own log reach the workspace, and the alert
   queries run
-- the nightly archive line copies a closed day to each host's own path and
-  leaves the active file alone
+- the nightly archive job copies a closed day to each host's own path,
+  leaves the active file alone and exits 0; a copy of it pointed at a
+  storage account that does not exist exits non-zero; both results reach the
+  `Syslog` table, and the two archive alert queries in `../alerts.md`, read
+  from that file, find what they should
+- re-running the first-boot file with a custom port and retention, then an
+  upgrade that passes only the version, then the defaults again: each install
+  passes its health check and keeps the saved settings
 - the proxy subnet can reach the real gateway
+
+`FIREWALL=1` (on `up` and `test`; off by default because it adds about ten
+minutes and a Standard Azure Firewall's hourly charge) builds the guide's
+"lock the exits" step before the proxies exist: an Azure Firewall with the
+guide's allow-list, and a route that sends the proxy subnet's internet
+traffic through it instead of the NAT gateway. Every check above then runs
+through it, including first boot, and `test` adds two: a host not on the
+list is refused, and the firewall logged the refusal. It also prints
+everything the firewall refused, which is how the list was found.
 
 When the guide changes, change the script to match, and the other way round.
 The script runs the guide's commands, so that a guide nobody ran is a failing

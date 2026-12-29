@@ -26,7 +26,7 @@ echo "deb [signed-by=$KEY] https://packages.microsoft.com/ubuntu/24.04/prod nobl
 	>/etc/apt/sources.list.d/microsoft-prod-azcopy.list
 # First boot races Ubuntu's own apt jobs for the lock; wait rather than fail.
 apt-get -q -o DPkg::Lock::Timeout=300 update >/dev/null ||
-	die "apt-get update failed (no route to packages.microsoft.com?)"
+	die "apt-get update failed (no route to packages.microsoft.com, or to the Ubuntu mirror on port 80?)"
 apt-get -q -y -o DPkg::Lock::Timeout=300 install "azcopy=$AZCOPY_VERSION" >/dev/null ||
 	die "could not install azcopy $AZCOPY_VERSION from packages.microsoft.com"
 /usr/bin/azcopy --version >/dev/null || die "azcopy is installed but does not run"

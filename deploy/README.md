@@ -65,7 +65,11 @@ Then, in order:
 5. **Enforcement** — once the pilot holds, the egress rule from the README's
    "Making it mandatory": outbound 443 to the gateway from this host only.
    Use REJECT rather than DROP so stragglers fail instantly with a clear
-   error instead of hanging until their SDK times out.
+   error instead of hanging until their SDK times out. If you also restrict
+   what the proxy host itself may reach, remember it needs more than the
+   gateway: the release download at install, your archive, your log
+   shipper. Step 10 of the Azure guide lists every address a tested Azure
+   deployment needed.
 
 To do it by hand instead, the steps `install.sh` performs are: create the
 `consuslog` user, install a verified binary to

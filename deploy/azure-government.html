@@ -117,8 +117,11 @@
     <div class="arrow">→</div>
     <div class="box you">Local Log · 2 VMs<small>:4000 · logs to managed disk · ships to Sentinel</small></div>
     <div class="arrow">→</div>
-    <div class="box">api.consus.io<small>the only egress</small></div>
+    <div class="box">api.consus.io<small>where your traffic goes</small></div>
   </div>
+  <p class="pathnote">The VMs also reach your archive, Azure Monitor, and at
+  install GitHub and Microsoft's package repository. Step 10 lists every
+  address.</p>
 
   <h2>Before you start</h2>
   <p class="sub">Run every command below from a workstation with the Azure CLI,
@@ -153,8 +156,10 @@ VM_SIZE=Standard_D2as_v6</pre>
       <h3>Create the place the archive goes.</h3>
       <p>A storage account you own, private, for the nightly copy of each day's
       log. It comes first because the VMs are told its address at birth. The
-      archive is the complete record: the SIEM copy in step 8 truncates long
-      prompts.</p>
+      archive is the complete, long-term record: the SIEM copy in step 8
+      truncates long prompts, and the VMs delete their own copies after 90
+      days (step 3). Nothing on the VMs ever deletes from the archive; set
+      its retention with your own storage policy.</p>
       <pre>STORAGE=yourarchivename
 az storage account create -g $RG -n $STORAGE --sku Standard_GRS \
   --allow-blob-public-access false --min-tls-version TLS1_2
@@ -169,6 +174,15 @@ BLOB=$(az storage account show -g $RG -n $STORAGE --query primaryEndpoints.blob 
       and mounts the log disk, installs the hardened service, starts it, and
       checks it answers. If your review demands more, rebuild the binary from
       source and compare hashes: builds are byte-for-byte reproducible.</p>
+      <p>The archive step installs <code>azcopy</code> 10.31.0 from
+      Microsoft's signed package repository, after checking Microsoft's
+      signing key against a hash written in the file, and schedules the copy
+      for 00:15 UTC each night.</p>
+      <p>Cleanup is automatic. Each night the VM compresses closed days and
+      deletes them after <b>90 days</b>. To keep a different number of days,
+      add a line under the others, for example
+      <code>echo 'export LOCALLOG_RETAIN_DAYS=365'</code>; <code>off</code>
+      keeps everything (still compressed).</p>
       <pre>{ echo '#!/bin/sh'
   echo 'export LOCALLOG_VERSION=v1.0.1'
   echo 'export LOCALLOG_LOG_DEVICE=/dev/disk/azure/data/by-lun/0'
@@ -202,10 +216,12 @@ done</pre>
     </li>
     <li>
       <h3>Open exactly one door each way.</h3>
-      <p>Proxy subnet: port 4000 from the gateway subnet, nothing else.
-      Gateway subnet: only Azure's own management range from outside your
-      network. Outbound, the VMs need <b>direct</b> 443 through your NAT
-      gateway: no corporate CONNECT proxy in the middle.</p>
+      <p>Proxy subnet: port 4000 from the gateway subnet, nothing else, so
+      not SSH either, even from inside your network; step 10 says how you
+      reach the VMs instead. Gateway subnet: only Azure's own management
+      range from outside your network. Outbound, the VMs need <b>direct</b>
+      access through your NAT gateway, with no corporate CONNECT proxy in
+      the middle; step 10 narrows it to a list.</p>
       <pre>az network nsg create -g $RG -n proxy-nsg
 az network nsg rule create -g $RG --nsg-name proxy-nsg -n from-gateway --priority 100 \
   --access Allow --protocol Tcp --source-address-prefixes GATEWAY-SUBNET-CIDR --destination-port-ranges 4000
@@ -289,19 +305,100 @@ done</pre>
       <code>dropped&nbsp;&gt;&nbsp;0</code> (entries lost — page), an absence alert
       when no lines arrive during working hours, and disk at 80%. For this
       product, <b>logging-stopped is a worse failure than proxy-down.</b></p>
+      <p>And two for the archive. Each nightly run logs one line,
+      <code>archive ok</code> or <code>archive FAILED</code>, which the rule
+      from step 8 ships to the <code>Syslog</code> table. Alert on a failed
+      run (the last query below), and on a VM with no successful run in 26
+      hours, which also catches a night the job never ran; that query is in
+      <code>deploy/alerts.md</code>.</p>
       <pre>ConsusLocalLog_CL | where dropped &gt; 0
 ConsusLocalLog_CL | summarize newest=max(TimeGenerated) | where newest &lt; ago(15m)
-Syslog | where ProcessName == "consus-local-log" and SyslogMessage has "log write failed"</pre>
+Syslog | where ProcessName == "consus-local-log" and SyslogMessage has "log write failed"
+Syslog | where ProcessName == "consus-local-log-archive" and SeverityLevel == "error"</pre>
     </li>
     <li>
       <h3>Lock the exits.</h3>
-      <p>Host access through Azure Bastion or run-command only — no public
-      SSH. The nightly archive is already running: each VM copies its closed
-      days to <code>consus-local-log/&lt;hostname&gt;/</code> at 00:15 UTC.
-      When the pilot holds, make it mandatory: an Azure Firewall application
-      rule allowing <code>api.consus.io:443</code> from the proxy subnet
-      alone, denied everywhere else, so stragglers fail fast instead of
-      hanging.</p>
+      <p>Reach the VMs with <code>az vm run-command</code> only. It needs no
+      SSH, no open port and no public address, and every command in this
+      guide that touches a VM uses it. The nightly archive is already
+      running: each VM copies its closed days to
+      <code>consus-local-log/&lt;hostname&gt;/</code> at 00:15 UTC. To run
+      it now, and see azcopy's summary end in
+      <code>Final Job Status: Completed</code>:</p>
+      <pre>az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
+  --scripts /usr/local/sbin/consus-local-log-archive --query 'value[0].message' -o tsv</pre>
+      <p>When the pilot holds, make the proxy mandatory: send the proxy
+      subnet's internet traffic through an Azure Firewall that allows the
+      list below and refuses everything else. The proxy itself only ever
+      connects to <code>api.consus.io</code>; the rest is the VM around it.
+      We built this firewall in front of two new VMs and read its log: the
+      list is what first boot, log shipping, the archive and the proxy
+      needed, and nothing more.</p>
+      <pre><span class="c"># Always</span>
+api.consus.io                            <span class="c"># the proxy's upstream</span>
+$STORAGE.blob.core.usgovcloudapi.net     <span class="c"># the nightly archive</span>
+global.handler.control.monitor.azure.us  <span class="c"># log agent: its settings</span>
+$WORKSPACE_ID.ods.opinsights.azure.us    <span class="c"># log agent: heartbeat and the service log</span>
+$LOCATION.prod.la.ingest.monitor.core.usgovcloudapi.net  <span class="c"># log agent: the log lines</span>
+<span class="c"># At install and upgrade only, which includes a replacement VM's first boot</span>
+github.com                               <span class="c"># the release</span>
+release-assets.githubusercontent.com     <span class="c"># where github.com sends the download</span>
+packages.microsoft.com                   <span class="c"># azcopy and its signing key</span>
+azure.archive.ubuntu.com, port 80        <span class="c"># apt reads Ubuntu's index before installing azcopy</span></pre>
+      <p>Every entry is port 443 except the Ubuntu mirror, which Azure's
+      Ubuntu images reach over plain HTTP (apt checks signatures itself).
+      Without it the archive step fails at first boot. Ubuntu's automatic
+      security updates, on by default, use it too, so you may want it
+      always. The last address is not in Microsoft's list for the log
+      agent; the firewall's log showed it refused, and log lines stopped
+      until it was allowed. Microsoft's list also names
+      <code>$LOCATION.handler.control.monitor.azure.us</code>; our VMs never
+      used it.</p>
+      <p>The VMs also try hosts they do not need: Ubuntu's message-of-the-day,
+      snap store, firmware, entropy and Ubuntu Pro servers, and Azure storage
+      accounts named <code>umsa…</code>, which the VM agent tries before
+      falling back to its own path. Refusing them changed nothing.
+      Managed-identity tokens (169.254.169.254), the VM agent and
+      run-command (168.63.129.16) never pass the firewall.</p>
+      <pre>WORKSPACE_ID=$(az monitor log-analytics workspace show -g $RG -n YOUR-WORKSPACE --query customerId -o tsv)
+az network vnet subnet create -g $RG --vnet-name $VNET -n AzureFirewallSubnet --address-prefix FIREWALL-SUBNET-CIDR  <span class="c"># a /26</span>
+az network public-ip create -g $RG -n firewall-ip --sku Standard
+az network firewall policy create -g $RG -n egress-policy --sku Standard
+az network firewall policy rule-collection-group create -g $RG --policy-name egress-policy -n egress --priority 100
+az network firewall policy rule-collection-group collection add-filter-collection -g $RG \
+  --policy-name egress-policy --rcg-name egress -n proxies --collection-priority 100 --action Allow \
+  --rule-type ApplicationRule --rule-name always --source-addresses PROXY-SUBNET-CIDR --protocols Https=443 \
+  --target-fqdns api.consus.io $STORAGE.blob.core.usgovcloudapi.net global.handler.control.monitor.azure.us \
+    $WORKSPACE_ID.ods.opinsights.azure.us $LOCATION.prod.la.ingest.monitor.core.usgovcloudapi.net
+az network firewall policy rule-collection-group collection rule add -g $RG \
+  --policy-name egress-policy --rcg-name egress --collection-name proxies \
+  --rule-type ApplicationRule --name install --source-addresses PROXY-SUBNET-CIDR --protocols Https=443 \
+  --target-fqdns github.com release-assets.githubusercontent.com packages.microsoft.com
+az network firewall policy rule-collection-group collection rule add -g $RG \
+  --policy-name egress-policy --rcg-name egress --collection-name proxies \
+  --rule-type ApplicationRule --name ubuntu --source-addresses PROXY-SUBNET-CIDR --protocols Http=80 \
+  --target-fqdns azure.archive.ubuntu.com
+az network firewall create -g $RG -n egress-firewall --sku AZFW_VNet --tier Standard \
+  --firewall-policy egress-policy --vnet-name $VNET --conf-name ipconfig --public-ip firewall-ip
+
+<span class="c"># Then the route: the proxy subnet's internet traffic goes to the firewall, not the NAT gateway</span>
+FIREWALL_IP=$(az network firewall show -g $RG -n egress-firewall --query 'ipConfigurations[0].privateIPAddress' -o tsv)
+az network route-table create -g $RG -n proxy-routes
+az network route-table route create -g $RG --route-table-name proxy-routes -n internet-via-firewall \
+  --address-prefix 0.0.0.0/0 --next-hop-type VirtualAppliance --next-hop-ip-address $FIREWALL_IP
+az network vnet subnet update -g $RG --vnet-name $VNET -n proxy --route-table proxy-routes
+
+<span class="c"># To see what it allows and refuses: its log, in tables AZFWApplicationRule and AZFWNetworkRule</span>
+az monitor diagnostic-settings create -n to-workspace --workspace $WORKSPACE --export-to-resource-specific true \
+  --resource $(az network firewall show -g $RG -n egress-firewall --query id -o tsv) \
+  --logs '[{"category":"AZFWApplicationRule","enabled":true},{"category":"AZFWNetworkRule","enabled":true}]'</pre>
+      <p>The firewall took about nine minutes to create. With it in place, a
+      request from a proxy to a host not on the list failed at once (in 0.03
+      seconds), and the firewall's log showed the refusal. If you would rather the archive never left your
+      network, give the storage account a private endpoint and drop it from
+      the list; we did not build that. The <code>az network firewall</code>
+      commands come from a CLI extension, which the CLI offers to install
+      the first time.</p>
     </li>
   </ol>
 
@@ -403,7 +500,9 @@ az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
   <h2>Upgrading</h2>
   <p class="sub">Change <code>LOCALLOG_VERSION</code> in <code>first-boot.sh</code>
   and run the same file on each VM, <b>one VM at a time</b>; the install is safe
-  to repeat and leaves the log where it is. The stopping proxy finishes its
+  to repeat and leaves the log where it is, and settings you leave out keep
+  their earlier values. Behind the firewall from step 10, an upgrade needs
+  its install entries. The stopping proxy finishes its
   in-flight streams first, and the gateway routes around it within about ten
   seconds. During those seconds some new requests get a 502, which the common
   SDKs retry by themselves. With a single VM the same restart is an outage for
@@ -416,7 +515,8 @@ az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
       The VM's identity serves the log agent and the archive copy only.</span></li>
     <li><span><b>No inbound from the internet.</b> Private subnets, a gateway whose
       public address has no listener and no way in (the load balancer has no
-      public address at all), Bastion for humans.</span></li>
+      public address at all), and <code>az vm run-command</code> for
+      humans.</span></li>
     <li><span><b>No agent, no callback, no telemetry.</b> The proxy's only outbound
       connection is the traffic you send through it.</span></li>
     <li><span><b>No sovereign-cloud surprises.</b> Government-cloud friction usually

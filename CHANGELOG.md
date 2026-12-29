@@ -49,6 +49,17 @@ broke.
   now comes from Microsoft's signed apt repository at a pinned version, with
   the signing key checked against a recorded hash, in place of an unchecked
   "latest" download.
+- The Azure Government guide's "lock the exits" step is now a tested
+  Azure Firewall build with an exact allow-list: every address the VMs
+  needed, each with its reason, split into always and install-and-upgrade
+  only, found by building it and reading what the firewall refused.
+  `deploy/verify/azure-government.sh` builds it with `FIREWALL=1` and runs
+  every check through it.
+- `deploy/verify/azure-government.sh test` now also runs the nightly archive
+  job and a deliberately failing copy of it, checks both results reach the
+  workspace and that the two archive alerts from `deploy/alerts.md` find
+  them, checks the 90-day cleanup, and re-runs the install with a custom
+  port and retention and then with only a version.
 
 ### Fixed
 
@@ -66,6 +77,10 @@ broke.
   overwrote each other.
 - The systemd unit's comments are plain ASCII, so the file survives cloud
   CLIs that reject anything else in first-boot data.
+- The Azure Government guide no longer suggests Azure Bastion: its own
+  network rule refuses SSH from inside the network, and Bastion was never
+  tested. Host access is `az vm run-command`. It also no longer calls
+  `api.consus.io` the only egress; it lists everything the VMs reach.
 
 ## [1.0.0] - 2026-08-19
 

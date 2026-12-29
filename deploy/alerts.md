@@ -76,6 +76,50 @@ before compression.
   outage. Client traffic is failing fast with 502s during this window and
   every 502 is still logged.
 
+## 5. The nightly archive (Azure; page next business day)
+
+Where the archive is the complete record (the Azure guide's
+[`azure/first-boot-archive.sh`](azure/first-boot-archive.sh)), a night it
+does not run is a day that exists only on the host. Each run logs one line to
+syslog, facility `daemon`, tag `consus-local-log-archive`, which the
+collection rule ships to the `Syslog` table:
+
+- priority `info`, text `archive ok: Final Job Status: Completed; Number of
+  Copy Transfers Completed: N`
+- priority `err`, text `archive FAILED: exit N; ...` followed by azcopy's own
+  final status and error
+
+Alert on either query. A failure:
+
+```kusto
+Syslog
+| where ProcessName == "consus-local-log-archive" and SeverityLevel == "err"
+| project TimeGenerated, Computer, SyslogMessage
+```
+
+And absence, which matters as much: a missing role assignment fails loudly,
+but a deleted cron file or a VM that was off at 00:15 logs nothing at all.
+This lists every host that has been up for more than a day (by the agent's
+heartbeat) with no successful run in the last 26 hours:
+
+```kusto
+Heartbeat
+| where TimeGenerated > ago(2d)
+| summarize first_seen=min(TimeGenerated), seen=max(TimeGenerated) by Computer
+| where seen > ago(1h) and first_seen < ago(26h)
+| join kind=leftanti (
+    Syslog
+    | where TimeGenerated > ago(26h)
+    | where ProcessName == "consus-local-log-archive" and SeverityLevel == "info"
+    | distinct Computer
+  ) on Computer
+```
+
+To see the result on the host itself: `journalctl -t consus-local-log-archive`.
+To archive now, as root: `/usr/local/sbin/consus-local-log-archive`. It
+prints azcopy's summary, ending `Final Job Status: Completed` on success,
+logs the same line the nightly run would, and exits non-zero on failure.
+
 ## Traffic alerts
 
 Content-level alerts — named program keywords in requests, error-rate spikes,

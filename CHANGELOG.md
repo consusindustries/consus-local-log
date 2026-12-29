@@ -41,6 +41,14 @@ broke.
 - `deploy/README.md`: "What a load balancer gets wrong" — the four defaults
   that make a working proxy look broken — and guidance on running two
   instances.
+- The nightly archive reports its result and installs azcopy verified.
+  Each run logs `archive ok` or `archive FAILED`, with azcopy's own status,
+  to syslog under the tag `consus-local-log-archive`, so it reaches the
+  workspace through the existing collection rule; `deploy/alerts.md` gives
+  the queries for a failed run and for no successful run in 26 hours. azcopy
+  now comes from Microsoft's signed apt repository at a pinned version, with
+  the signing key checked against a recorded hash, in place of an unchecked
+  "latest" download.
 
 ### Fixed
 

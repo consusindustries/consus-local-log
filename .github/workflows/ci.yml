@@ -80,6 +80,7 @@ jobs:
           set -euo pipefail
           for f in deploy/install.sh deploy/azure/first-boot-archive.sh deploy/verify/client-tests.sh; do sh -n "$f"; done
           bash -n deploy/verify/azure-government.sh
+          bash -n deploy/azure/deploy.sh
           python3 -m py_compile deploy/verify/upstream-stub.py
           python3 -m json.tool deploy/azure/log-table.json > /dev/null
           python3 -m json.tool deploy/azure/collection-rule.json > /dev/null
@@ -98,5 +99,6 @@ jobs:
           v=$(sed -n 's/^VERSION="${LOCALLOG_VERSION:-\(.*\)}"$/\1/p' deploy/install.sh)
           test -n "$v"
           grep -q "LOCALLOG_VERSION:-$v}" deploy/verify/azure-government.sh
+          grep -q "LOCALLOG_VERSION:-$v}" deploy/azure/deploy.sh
           grep -q "export LOCALLOG_VERSION=$v'" deploy/azure-government.html
           grep -q "clone --branch $v " deploy/azure-government.html

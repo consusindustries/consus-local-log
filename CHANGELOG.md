@@ -10,6 +10,18 @@ a field's name, type, or meaning will appear here first.
 
 ## [Unreleased]
 
+No change to the proxy or the log schema.
+
+### Added
+
+- `deploy/azure/deploy.sh`: builds the Azure Government guide's deployment
+  in a resource group and virtual network you already have. It asks for the
+  choices that matter (one or two VMs, Application Gateway or load balancer),
+  shows the plan with a rough monthly cost, and creates nothing until you
+  confirm. Safe to run again after an interruption. Run in Azure Government
+  with two VMs and the Application Gateway; the load balancer and one-VM
+  choices have not been.
+
 ## [1.0.1] - 2026-12-29
 
 No change to the proxy or the log schema. Everything here is under `deploy/`,

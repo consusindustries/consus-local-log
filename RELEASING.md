@@ -7,8 +7,8 @@ the README; this file is the producing side.
    the date. Anything touching the log schema gets called out explicitly.
 2. Set the new version where deployments pin it: the default in
    `deploy/install.sh`, and the same string in
-   `deploy/verify/azure-government.sh` and `deploy/azure-government.html`.
-   CI's `deploy` job fails if the three disagree.
+   `deploy/verify/azure-government.sh`, `deploy/azure/deploy.sh` and
+   `deploy/azure-government.html`. CI's `deploy` job fails if they disagree.
 3. Confirm a clean tree: `gofmt -l .` empty, `go vet ./...`,
    `go test -race ./...`, `git status` clean, `go.mod` still has no requires.
 4. Tag with a signature and push:

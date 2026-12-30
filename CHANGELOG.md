@@ -10,6 +10,8 @@ a field's name, type, or meaning will appear here first.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+
 No change to the proxy or the log schema. Everything here is under `deploy/`,
 and comes from building the Azure Government guide for real and fixing what
 broke.

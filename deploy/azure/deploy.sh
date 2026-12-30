@@ -32,9 +32,16 @@
 #   CERT_PASSWORD        self-signed to make one for a test
 #   CLIENT_CIDRS         (load-balancer) address ranges your tools call from,
 #                        separated by spaces
+#   WAY_OUT              nat: create a NAT gateway, which has a public address,
+#                        for the VMs' outbound traffic. existing: create none;
+#                        your network already gives the proxy subnet a way to
+#                        the addresses in step 10 of the guide. If that takes
+#                        a route table, create the subnet with it first. Not
+#                        asked when the subnet has a NAT gateway or route table.
 #   SHIP_LOGS            yes: also send the log to a new Log Analytics
-#                        workspace, so that it can be searched. no: the log
-#                        lives on the VMs and in the storage account only
+#                        workspace, to search it and to run the alerts, which
+#                        all query it. no: the log lives on the VMs and in the
+#                        storage account only, and nothing can alert you
 #
 # Not asked, only read:
 #
@@ -206,7 +213,7 @@ else
 		esac
 	done
 fi
-ask SHIP_LOGS "Also copy the log to a Log Analytics workspace, to search it (yes or no)" no
+ask SHIP_LOGS "Also copy the log to a Log Analytics workspace, for search and alerts (yes or no)" yes
 one_of SHIP_LOGS yes no
 
 # The front door's fixed private address: the tenth in its subnet. Azure
@@ -232,12 +239,20 @@ if [ "$NEW_VMS" -gt 0 ]; then
 		die "not enough quota for $NEW_VMS x $VM_SIZE in $LOCATION: $FREE vCPUs of $FAMILY left. Ask Azure for more, or set VM_SIZE to a size from another family"
 fi
 
-# The VMs need a way out to the internet. Leave one that is there alone.
+# The VMs need a way out to the internet. One that is there is left alone. A
+# new one is a public address in someone's network, so it is never assumed:
+# there is no default, and an unattended run has to say.
 MAKE_NAT=no
-if ! exists network vnet subnet show -g "$VNET_RG" --vnet-name "$VNET" -n "$PROXY_SUBNET"; then
-	MAKE_NAT=yes
-elif [ -z "$(subnet show "$PROXY_SUBNET" --query '[natGateway.id, routeTable.id][?@]' -o tsv)" ]; then
-	MAKE_NAT=yes
+if ! exists network vnet subnet show -g "$VNET_RG" --vnet-name "$VNET" -n "$PROXY_SUBNET" ||
+	[ -z "$(subnet show "$PROXY_SUBNET" --query '[natGateway.id, routeTable.id][?@]' -o tsv)" ]; then
+	[ -n "${WAY_OUT:-}" ] || echo "
+The proxies must reach Consus and a few other addresses on the internet.
+  nat       create a NAT gateway with a public address, outbound only
+  existing  create nothing; your network already routes this subnet out,
+            for example through your own firewall"
+	ask WAY_OUT "Way out, nat or existing"
+	one_of WAY_OUT nat existing
+	[ "$WAY_OUT" = existing ] || MAKE_NAT=yes
 fi
 
 # --- Plan ------------------------------------------------------------------
@@ -253,8 +268,9 @@ for vm in $PROXIES; do ! exists vm show -g "$RG" -n "$vm" || KEPT="$KEPT $vm"; d
 # the Application Gateway and its address, 23 for the load balancer.
 COST=""
 if [ "$VM_SIZE" = Standard_D2as_v6 ] && [ "$LOG_DISK_GB" = 256 ]; then
-	COST=$((VMS * 127 + 46 + 23))
-	[ "$FRONT_DOOR" = load-balancer ] || COST=$((VMS * 127 + 46 + 333))
+	COST=$((VMS * 127 + 23))
+	[ "$FRONT_DOOR" = load-balancer ] || COST=$((VMS * 127 + 333))
+	if [ "$MAKE_NAT" = yes ] || exists network nat gateway show -g "$RG" -n llm-proxy-nat; then COST=$((COST + 46)); fi
 fi
 
 if [ -z "$KEPT" ]; then
@@ -268,7 +284,7 @@ cat <<PLAN
   resource group  $RG ($LOCATION)
   proxies         $VMS x $VM_SIZE, Ubuntu 24.04, ${LOG_DISK_GB} GB log disk each, no public address
                   in subnet $PROXY_SUBNET ($PROXY_CIDR), consus-local-log $VERSION
-  way out         $([ "$MAKE_NAT" = yes ] && echo "a new NAT gateway with one public address, outbound only" || echo "what subnet $PROXY_SUBNET already has; it must reach the addresses in step 10 of the guide")
+  way out         $([ "$MAKE_NAT" = yes ] && echo "a new NAT gateway with one public address, outbound only" || echo "your network's own; it must reach the addresses in step 10 of the guide")
 PLAN
 if [ "$FRONT_DOOR" = gateway ]; then
 	echo "  front door      Application Gateway, HTTPS, private address $FRONT_IP"
@@ -281,7 +297,7 @@ fi
 cat <<PLAN
   the log         each VM keeps $RETAIN days (off: forever); every night a copy goes to a
                   private storage account, which nothing here deletes from
-  search          $([ "$SHIP_LOGS" = yes ] && echo "a Log Analytics workspace gets a copy" || echo "none (SHIP_LOGS=no)")
+  search          $([ "$SHIP_LOGS" = yes ] && echo "a Log Analytics workspace gets a copy; its price per GB is not in the cost below" || echo "none (SHIP_LOGS=no)")
   cost            $([ -n "$COST" ] && echo "roughly \$$COST a month at Azure's December 2026 list prices, plus storage" || echo "depends on the VM size and disk you chose;")
                   $([ -n "$COST" ] && echo "and traffic. Your prices may differ:" || echo "see") https://azure.microsoft.com/pricing/calculator
                   You pay for as long as it exists, whether or not anyone uses it.
@@ -427,7 +443,7 @@ for vm in $PROXIES; do
 		*'"upstream_ok":true'*archive-scheduled*) echo "$vm: serving, reaches Consus, archive scheduled" ;;
 		*) die "$vm did not come up cleanly. It said:
 $out
-The usual cause is no route out from subnet $PROXY_SUBNET. An install that failed is not retried by running this again: delete $vm and its disks first." ;;
+The usual cause is no route out from subnet $PROXY_SUBNET to the addresses in step 10 of the guide. An install that failed is not retried by running this again: delete $vm and its disks first." ;;
 	esac
 	IPS="$IPS $(az vm show -g "$RG" -n "$vm" -d --query privateIps -o tsv)"
 done
@@ -511,10 +527,21 @@ if [ "$SHIP_LOGS" = yes ]; then
 		sleep 30
 	done
 	for vm in $PROXIES; do
-		az vm extension set -g "$RG" --vm-name "$vm" --name AzureMonitorLinuxAgent \
-			--publisher Microsoft.Azure.Monitor --enable-auto-upgrade true -o none
+		VM_ID="$(az vm show -g "$RG" -n "$vm" --query id -o tsv)"
+		# Not "az vm extension set": a current CLI makes it ask for an API
+		# version that Azure Government does not have yet, and it fails.
+		AGENT="$VM_ID/extensions/AzureMonitorLinuxAgent?api-version=2024-07-01"
+		az rest --method put --url "$AGENT" -o none --body "{\"location\":\"$LOCATION\",\"properties\":{\"publisher\":\"Microsoft.Azure.Monitor\",\"type\":\"AzureMonitorLinuxAgent\",\"typeHandlerVersion\":\"1.21\",\"autoUpgradeMinorVersion\":true,\"enableAutomaticUpgrade\":true}}"
+		echo "$vm: installing the log agent"
+		state=""
+		for try in $(seq 60); do
+			state="$(az rest --method get --url "$AGENT" --query properties.provisioningState -o tsv 2>/dev/null || true)"
+			case "$state" in Succeeded | Failed) break ;; esac
+			sleep 10
+		done
+		[ "$state" = Succeeded ] || die "the log agent did not install on $vm (state: ${state:-unknown}). The proxy itself is working and logging."
 		az rest --method put -o none --body "{\"properties\":{\"dataCollectionRuleId\":\"$RULE\"}}" \
-			--url "$(az vm show -g "$RG" -n "$vm" --query id -o tsv)/providers/Microsoft.Insights/dataCollectionRuleAssociations/consus-local-log?api-version=2023-03-11"
+			--url "$VM_ID/providers/Microsoft.Insights/dataCollectionRuleAssociations/consus-local-log?api-version=2023-03-11"
 	done
 fi
 
@@ -546,7 +573,10 @@ cat <<DONE
   4. See a request in the log:
        az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \\
          --scripts 'tail -qn1 /var/log/consus/*.jsonl | cut -c1-300' --query 'value[0].message' -o tsv
-  5. Alerts, and closing the ways around the proxy: steps 9 and 10 of
-     deploy/azure-government.html. Until your network blocks api.consus.io from
+  5. Alerts: $([ "$SHIP_LOGS" = yes ] && echo "step 9 of deploy/azure-government.html. Until they are set, nothing tells
+     you that logging or the nightly archive has stopped." || echo "none are possible yet. They all search Log Analytics, so nothing tells you
+     that logging or the nightly archive has stopped. To fix that, run this again
+     with SHIP_LOGS=yes, then do step 9 of deploy/azure-government.html.")
+  6. Close the ways around the proxy: step 10 of the same guide. Until your network blocks api.consus.io from
      everywhere except subnet $PROXY_SUBNET, a tool set up differently goes unlogged.
 DONE

@@ -28,8 +28,8 @@ required by the proxy.
 
 [`azure/deploy.sh`](azure/deploy.sh) builds the Azure Government guide's
 deployment in a resource group and virtual network you already have. It asks
-how many VMs (one or two) and which front door (Application Gateway or load
-balancer), shows the plan, and creates nothing until you type `yes`. Read it
+how many VMs (one or two), which front door (Application Gateway or load
+balancer) and which way out to the internet, shows the plan, and creates nothing until you type `yes`. Read it
 first. DNS, alerts and closing the ways around the proxy are left to you, and
 it lists them when it finishes.
 

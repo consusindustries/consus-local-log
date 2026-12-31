@@ -327,7 +327,23 @@ Syslog | where ProcessName == "consus-local-log-archive" and SeverityLevel == "e
       <code>Final Job Status: Completed</code>:</p>
       <pre>az vm run-command invoke -g $RG -n llm-proxy-1 --command-id RunShellScript \
   --scripts /usr/local/sbin/consus-local-log-archive --query 'value[0].message' -o tsv</pre>
-      <p>When the pilot holds, make the proxy mandatory: send the proxy
+      <p>A day is copied again once cleanup has compressed it, so the archive
+      holds most days twice, as <code>.jsonl</code> and
+      <code>.jsonl.gz</code>, with the same lines in both. That is what lets
+      it catch up by itself after several failed nights. Count or search one
+      of the two, not both.</p>
+      <p><b>When the pilot holds, make the proxy mandatory: block
+      <code>api.consus.io</code> on port 443 from everywhere except the proxy
+      subnet.</b> That means every other subnet, and any office or VPN
+      network your people work from. Until you do, a tool pointed straight at
+      <code>api.consus.io</code> works and leaves no line in your log. The
+      rule belongs on whatever firewall already carries that traffic, because
+      it has to match a name, and a network security group matches only
+      addresses. Have it refuse the connection rather than drop it, so that
+      a tool with the old setting fails at once. To check it, run this from a
+      staff machine; it should fail to connect:</p>
+      <pre>curl -m 10 https://api.consus.io/</pre>
+      <p>Then limit what the proxies themselves can reach. Send the proxy
       subnet's internet traffic through an Azure Firewall that allows the
       list below and refuses everything else. The proxy itself only ever
       connects to <code>api.consus.io</code>; the rest is the VM around it.

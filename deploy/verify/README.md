@@ -46,7 +46,7 @@ What `test` checks:
   proxy new requests within seconds
 - log lines and the service's own log reach the workspace, and the alert
   queries run
-- the nightly archive job copies a closed day to each host's own path,
+- the nightly archive job copies a closed day, and one already compressed, to each host's own path,
   leaves the active file alone and exits 0; a copy of it pointed at a
   storage account that does not exist exits non-zero; both results reach the
   `Syslog` table, and the two archive alert queries in `../alerts.md`, read

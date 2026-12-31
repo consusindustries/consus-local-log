@@ -116,6 +116,10 @@ Heartbeat
   ) on Computer
 ```
 
+After a failure is fixed, the next run copies every day it missed, including
+days the host has since compressed. Only days older than the host's retention
+(90 days by default) are gone.
+
 To see the result on the host itself: `journalctl -t consus-local-log-archive`.
 To archive now, as root: `/usr/local/sbin/consus-local-log-archive`. It
 prints azcopy's summary, ending `Final Job Status: Completed` on success,

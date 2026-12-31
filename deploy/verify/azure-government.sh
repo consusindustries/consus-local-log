@@ -467,15 +467,16 @@ EOF
 		fail "before any archive run, the no-success alert lists $n hosts, not 2"
 	cat >"$WORK/archive.sh" <<'EOF'
 cp "/var/log/consus/$(date -u +%F).jsonl" /var/log/consus/2000-01-01.jsonl   # a fabricated closed day
+gzip -c /var/log/consus/2000-01-01.jsonl >/var/log/consus/2000-01-02.jsonl.gz   # and one already compressed
 out="$(/usr/local/sbin/consus-local-log-archive)"
 echo "exit=$?"
 printf '%s\n' "$out" | grep -E 'Final Job Status|Copy Transfers Completed'
-rm -f /var/log/consus/2000-01-01.jsonl
+rm -f /var/log/consus/2000-01-01.jsonl /var/log/consus/2000-01-02.jsonl.gz
 EOF
 	for vm in llm-proxy-1 llm-proxy-2; do
 		out="$(on_vm "$vm" "$WORK/archive.sh")"
-		grep -q 'Final Job Status: Completed$' <<<"$out" && grep -q 'Copy Transfers Completed: 1$' <<<"$out" &&
-			grep -qx 'exit=0' <<<"$out" && pass "$vm archived its closed day, skipped today's file, exited 0" ||
+		grep -q 'Final Job Status: Completed$' <<<"$out" && grep -q 'Copy Transfers Completed: 2$' <<<"$out" &&
+			grep -qx 'exit=0' <<<"$out" && pass "$vm archived a closed day and a compressed one, skipped today's file, exited 0" ||
 			fail "$vm archive: $(tr '\n' ' ' <<<"$out" | tail -c 400)"
 	done
 	# A failure must be as visible as a success. A copy of the job pointed at

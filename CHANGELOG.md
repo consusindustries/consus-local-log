@@ -10,6 +10,25 @@ a field's name, type, or meaning will appear here first.
 
 ## [Unreleased]
 
+No change to the proxy or the log schema.
+
+### Added
+
+- `deploy/azure/deploy.sh`: builds the Azure Government guide's deployment
+  in a resource group and virtual network you already have. It asks for the
+  choices that matter (one or two VMs, Application Gateway or load balancer),
+  shows the plan with a rough monthly cost, and creates nothing until you
+  confirm. Safe to run again after an interruption. Run in Azure Government
+  with two VMs and the Application Gateway, and with one VM, the load
+  balancer and Log Analytics.
+
+### Fixed
+
+- The Azure Government guide's log-agent step. The current Azure CLI makes
+  `az vm extension set` ask for an API version Azure Government does not
+  support, and it fails. The guide, `deploy.sh` and the verify script now
+  install the agent with `az rest` and a pinned API version.
+
 ## [1.0.1] - 2026-12-29
 
 No change to the proxy or the log schema. Everything here is under `deploy/`,

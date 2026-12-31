@@ -24,6 +24,20 @@ so that a production deployment is a half-day of copying and reviewing, not a
 design exercise. Adapt freely; nothing in this directory is executed or
 required by the proxy.
 
+## Azure, in one command
+
+[`azure/deploy.sh`](azure/deploy.sh) builds the Azure Government guide's
+deployment in a resource group and virtual network you already have. It asks
+how many VMs (one or two), which front door (Application Gateway or load
+balancer) and which way out to the internet, shows the plan, and creates nothing until you type `yes`. Read it
+first. DNS, alerts and closing the ways around the proxy are left to you, and
+it lists them when it finishes.
+
+```sh
+az cloud set --name AzureUSGovernment && az login
+bash deploy/azure/deploy.sh
+```
+
 ## Any Linux host: one script
 
 [`install.sh`](install.sh) is the whole install for a systemd Linux host — a

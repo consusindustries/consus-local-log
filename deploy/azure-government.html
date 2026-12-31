@@ -293,8 +293,8 @@ RULE=$(az group show -n $RG --query id -o tsv)/providers/Microsoft.Insights/data
 az rest --method put --url "$RULE?api-version=2023-03-11" --body @collection-rule.json
 
 for VM in llm-proxy-1 llm-proxy-2; do
-  az vm extension set -g $RG --vm-name $VM --name AzureMonitorLinuxAgent \
-    --publisher Microsoft.Azure.Monitor --enable-auto-upgrade true
+  az rest --method put --url "$(az vm show -g $RG -n $VM --query id -o tsv)/extensions/AzureMonitorLinuxAgent?api-version=2024-07-01" \
+    --body "{\"location\":\"$LOCATION\",\"properties\":{\"publisher\":\"Microsoft.Azure.Monitor\",\"type\":\"AzureMonitorLinuxAgent\",\"typeHandlerVersion\":\"1.21\",\"autoUpgradeMinorVersion\":true,\"enableAutomaticUpgrade\":true}}"
   az rest --method put --body "{\"properties\":{\"dataCollectionRuleId\":\"$RULE\"}}" \
     --url "$(az vm show -g $RG -n $VM --query id -o tsv)/providers/Microsoft.Insights/dataCollectionRuleAssociations/consus-local-log?api-version=2023-03-11"
 done</pre>

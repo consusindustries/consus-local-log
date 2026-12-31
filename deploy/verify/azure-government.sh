@@ -254,8 +254,11 @@ up() {
 		sleep 30
 	done
 	for vm in llm-proxy-1 llm-proxy-2; do
-		az vm extension set -g "$RG" --vm-name "$vm" --name AzureMonitorLinuxAgent \
-			--publisher Microsoft.Azure.Monitor --enable-auto-upgrade true -o none
+		# Not "az vm extension set": a current CLI makes it ask for an API
+		# version that Azure Government does not have yet, and it fails.
+		az rest --method put -o none \
+			--url "$(az vm show -g "$RG" -n "$vm" --query id -o tsv)/extensions/AzureMonitorLinuxAgent?api-version=2024-07-01" \
+			--body "{\"location\":\"$LOCATION\",\"properties\":{\"publisher\":\"Microsoft.Azure.Monitor\",\"type\":\"AzureMonitorLinuxAgent\",\"typeHandlerVersion\":\"1.21\",\"autoUpgradeMinorVersion\":true,\"enableAutomaticUpgrade\":true}}"
 		az rest --method put -o none \
 			--url "$(az vm show -g "$RG" -n "$vm" --query id -o tsv)/providers/Microsoft.Insights/dataCollectionRuleAssociations/consus-local-log?api-version=2023-03-11" \
 			--body "{\"properties\":{\"dataCollectionRuleId\":\"$RULE\"}}"

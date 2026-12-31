@@ -205,7 +205,7 @@ fi
 # LOCALLOG_RETAIN_DAYS. Nothing is deleted now; cron's first run is at 01:30.
 #
 # A day is gzipped only once untouched for two full days (-mtime +1). The
-# nightly archive (00:15, if installed) copies only *.jsonl, so this margin
+# nightly archive (00:15, if installed) also copies .gz, but this margin
 # means it has copied each day at least once, normally twice, before the day
 # becomes .gz; 01:30 keeps this run after the archive's. The active day is
 # also excluded by name. "\%" is cron's escape for a literal percent sign.

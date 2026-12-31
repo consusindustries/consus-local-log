@@ -28,6 +28,15 @@ No change to the proxy or the log schema.
   `az vm extension set` ask for an API version Azure Government does not
   support, and it fails. The guide, `deploy.sh` and the verify script now
   install the agent with `az rest` and a pinned API version.
+- The nightly Azure archive could lose a day. It copied only `*.jsonl`, so a
+  day compressed while the archive was failing (about three nights in a row)
+  was never copied, and later runs still reported success. It now copies
+  `*.jsonl.gz` too, and catches up by itself. The archive holds most days in
+  both forms. To get this on an existing VM, run the new first-boot file on
+  it, as in the guide's "Upgrading".
+- The Azure Government guide's last step said it made the proxy mandatory but
+  limited only the proxies. It now says to block `api.consus.io` from
+  everywhere else, and how to check.
 
 ## [1.0.1] - 2026-12-29
 

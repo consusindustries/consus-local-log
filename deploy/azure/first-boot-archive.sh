@@ -42,6 +42,11 @@ apt-get -q -y -o DPkg::Lock::Timeout=300 install "azcopy=$AZCOPY_VERSION" >/dev/
 # each other's days. Today's file is still being written, so it is skipped; a
 # day that gains late lines (a stream that began before midnight) is re-copied
 # the next night.
+#
+# Compressed days are copied too, or a day that cleanup compressed while the
+# archive was failing would never be archived, with every later run reporting
+# success. The cost is that the archive holds most days twice, as .jsonl and
+# .jsonl.gz, with the same lines in both.
 ARCHIVE=/usr/local/sbin/consus-local-log-archive
 {
 	echo '#!/bin/sh'
@@ -49,7 +54,7 @@ ARCHIVE=/usr/local/sbin/consus-local-log-archive
 	echo "# /etc/cron.d/consus-local-log-archive; run as root to archive now."
 	echo "URL='$LOCALLOG_ARCHIVE_URL'"
 	cat <<'SCRIPT_EOF'
-out="$(AZCOPY_AUTO_LOGIN_TYPE=MSI /usr/bin/azcopy sync /var/log/consus "$URL/$(hostname)" --include-pattern "*.jsonl" --exclude-pattern "$(date -u +%F).jsonl" 2>&1)"
+out="$(AZCOPY_AUTO_LOGIN_TYPE=MSI /usr/bin/azcopy sync /var/log/consus "$URL/$(hostname)" --include-pattern "*.jsonl;*.jsonl.gz" --exclude-pattern "$(date -u +%F).jsonl" 2>&1)"
 rc=$?
 printf '%s\n' "$out"
 status="$(printf '%s\n' "$out" | grep -m1 '^Final Job Status:')"
